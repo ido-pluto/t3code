@@ -22,6 +22,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Cookies from "effect/http/Cookies";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpMethod from "effect/http/HttpMethod";
@@ -193,7 +194,53 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "transfer-encoding",
   "connection",
   "x-frame-options",
+  "set-cookie",
 ]);
+
+/**
+ * Re-emits upstream IDE cookies and our proxy auth cookie via Effect's `Cookies` collection so
+ * Node/Web HTTP responses emit one `Set-Cookie` header per cookie (never comma-joined) and
+ * promote cookies to `SameSite=None; Secure; Partitioned` when framed inside `t3code://` or HTTPS.
+ */
+export function buildProxyResponseCookies(input: {
+  readonly upstreamCookies: Cookies.Cookies;
+  readonly authCookie: { readonly name: string; readonly value: string } | null;
+  readonly supportsSecurePartitioned: boolean;
+}): Cookies.Cookies {
+  let cookies = Cookies.empty;
+  for (const cookie of Object.values(input.upstreamCookies.cookies)) {
+    const nextOptions: Cookies.Cookie["options"] = input.supportsSecurePartitioned
+      ? {
+          ...cookie.options,
+          sameSite: "none",
+          secure: true,
+          partitioned: true,
+        }
+      : cookie.options;
+    cookies = Cookies.setUnsafe(cookies, cookie.name, cookie.value, nextOptions);
+  }
+  if (input.authCookie !== null) {
+    cookies = Cookies.setUnsafe(
+      cookies,
+      input.authCookie.name,
+      input.authCookie.value,
+      input.supportsSecurePartitioned
+        ? {
+            path: EMBEDDED_IDE_PROXY_PREFIX,
+            httpOnly: true,
+            sameSite: "none",
+            secure: true,
+            partitioned: true,
+          }
+        : {
+            path: EMBEDDED_IDE_PROXY_PREFIX,
+            httpOnly: true,
+            sameSite: "lax",
+          },
+    );
+  }
+  return cookies;
+}
 
 const ALLOWED_FRAME_ANCESTORS =
   "'self' t3code: t3code-dev: app: http://127.0.0.1:* http://localhost:*";
@@ -344,6 +391,10 @@ const authenticateProxyRequest = Effect.fn("EmbeddedIdeRoutes.authenticateProxyR
   cookieName: string,
 ) {
   const now = yield* Clock.currentTimeMillis;
+  // Electron frames `http://127.0.0.1` inside `t3code://app`, which Chromium treats as cross-site
+  // (requiring `SameSite=None; Secure; Partitioned`), while loopback is a trustworthy Secure origin.
+  const supportsSecurePartitioned =
+    isSecureProxyRequest(request, url) || isLoopbackHostname(url.hostname);
   const cookies = parseCookieHeader(request.headers.cookie);
   const grantToken = cookies.get(cookieName);
   const existingGrant = grantToken ? activeProxyGrants.get(grantToken) : undefined;
@@ -351,7 +402,8 @@ const authenticateProxyRequest = Effect.fn("EmbeddedIdeRoutes.authenticateProxyR
     return {
       sessionId: existingGrant.sessionId,
       grantToken: grantToken ?? null,
-      setCookie: null as string | null,
+      authCookie: null as { readonly name: string; readonly value: string } | null,
+      supportsSecurePartitioned,
     };
   }
   if (grantToken && existingGrant) {
@@ -360,14 +412,12 @@ const authenticateProxyRequest = Effect.fn("EmbeddedIdeRoutes.authenticateProxyR
   const session = yield* authenticateMediaRequest(AuthTerminalOperateScope);
   yield* authenticateMediaRequest(AuthFilesystemWriteScope);
   const secret = yield* mintProxyGrant(session.sessionId);
-  // Electron frames `http://127.0.0.1` inside `t3code://app`, which Chromium treats as cross-site
-  // (requiring `SameSite=None; Secure; Partitioned`), while loopback is a trustworthy Secure origin.
-  const supportsSecurePartitionedCookie =
-    isSecureProxyRequest(request, url) || isLoopbackHostname(url.hostname);
-  const cookieAttrs = supportsSecurePartitionedCookie
-    ? `${cookieName}=${secret}; Path=${EMBEDDED_IDE_PROXY_PREFIX}; HttpOnly; SameSite=None; Secure; Partitioned`
-    : `${cookieName}=${secret}; Path=${EMBEDDED_IDE_PROXY_PREFIX}; HttpOnly; SameSite=Lax`;
-  return { sessionId: session.sessionId, grantToken: secret, setCookie: cookieAttrs };
+  return {
+    sessionId: session.sessionId,
+    grantToken: secret,
+    authCookie: { name: cookieName, value: secret },
+    supportsSecurePartitioned,
+  };
 });
 
 const statusHandler = Effect.gen(function* () {
@@ -487,7 +537,7 @@ const proxyHandler = Effect.gen(function* () {
   );
 
   const upstreamRes = yield* httpClient.execute(upstreamReq);
-  const headers: Record<string, string | ReadonlyArray<string>> = {};
+  const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(upstreamRes.headers)) {
     if (DROPPED_RESPONSE_HEADERS.has(name) || value === undefined) continue;
     if (name === "content-security-policy") {
@@ -496,19 +546,13 @@ const proxyHandler = Effect.gen(function* () {
     }
     headers[name] = value;
   }
-  if (auth.setCookie !== null) {
-    const existingSetCookie = headers["set-cookie"];
-    if (typeof existingSetCookie === "string") {
-      headers["set-cookie"] = [existingSetCookie, auth.setCookie];
-    } else if (Array.isArray(existingSetCookie)) {
-      headers["set-cookie"] = [...existingSetCookie, auth.setCookie];
-    } else {
-      headers["set-cookie"] = auth.setCookie;
-    }
-  }
+  const responseCookies = buildProxyResponseCookies({
+    upstreamCookies: upstreamRes.cookies,
+    authCookie: auth.authCookie,
+    supportsSecurePartitioned: auth.supportsSecurePartitioned,
+  });
 
-  const contentType =
-    typeof headers["content-type"] === "string" ? headers["content-type"] : undefined;
+  const contentType = headers["content-type"];
   if (upstreamRes.status === 200 && contentType?.toLowerCase().includes("text/html")) {
     const html = yield* upstreamRes.text;
     const webDefaults = yield* service.getWebConfigurationDefaults();
@@ -520,15 +564,15 @@ const proxyHandler = Effect.gen(function* () {
     }
     return HttpServerResponse.text(patchedHtml, {
       status: upstreamRes.status,
-      headers: headers as Record<string, string>,
+      headers,
       contentType,
-    });
+    }).pipe(HttpServerResponse.mergeCookies(responseCookies));
   }
   return HttpServerResponse.stream(upstreamRes.stream.pipe(Stream.interruptWhen(invalidated)), {
     status: upstreamRes.status,
-    headers: headers as Record<string, string>,
+    headers,
     ...(contentType ? { contentType } : {}),
-  });
+  }).pipe(HttpServerResponse.mergeCookies(responseCookies));
 });
 
 const contextHandler = Effect.gen(function* () {
