@@ -521,6 +521,13 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.language !== DEFAULT_UNIFIED_SETTINGS.language ? [gt`Language`] : []),
     ...(settings.usageLimitsShowUsed ? [gt`Show usage consumed`] : []),
     ...(settings.embeddedIdeEnabled ? [gt`Embedded IDE`] : []),
+    ...(settings.embeddedIdeMinCachedWorkspaces !==
+    DEFAULT_UNIFIED_SETTINGS.embeddedIdeMinCachedWorkspaces
+      ? [gt`Minimum cached IDE workspaces`]
+      : []),
+    ...(settings.embeddedIdeKeepAliveHours !== DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveHours
+      ? [gt`IDE workspace keep-alive window`]
+      : []),
     ...(settings.timestampFormat !== DEFAULT_UNIFIED_SETTINGS.timestampFormat
       ? [gt`Time format`]
       : []),
@@ -736,6 +743,8 @@ export function useSettingsRestore(onRestored?: () => void) {
       usageLimitsShowUsed: DEFAULT_UNIFIED_SETTINGS.usageLimitsShowUsed,
       embeddedIdeEnabled: DEFAULT_UNIFIED_SETTINGS.embeddedIdeEnabled,
       embeddedIdeAdapter: DEFAULT_UNIFIED_SETTINGS.embeddedIdeAdapter,
+      embeddedIdeMinCachedWorkspaces: DEFAULT_UNIFIED_SETTINGS.embeddedIdeMinCachedWorkspaces,
+      embeddedIdeKeepAliveHours: DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveHours,
       timestampFormat: DEFAULT_UNIFIED_SETTINGS.timestampFormat,
       notificationMode: DEFAULT_UNIFIED_SETTINGS.notificationMode,
       hostRequestNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.hostRequestNotificationsEnabled,
@@ -1271,6 +1280,127 @@ export function GeneralSettingsPanel() {
             />
           }
         />
+        {settings.embeddedIdeEnabled ? (
+          <>
+            <SettingsRow
+              {...setting("embedded-ide-min-cached")}
+              description={
+                <T>
+                  Minimum number of recent VS Code workspaces kept mounted in memory even after the
+                  keep-alive window expires.
+                </T>
+              }
+              resetAction={
+                settings.embeddedIdeMinCachedWorkspaces !==
+                DEFAULT_UNIFIED_SETTINGS.embeddedIdeMinCachedWorkspaces ? (
+                  <SettingResetButton
+                    ariaLabel={gt`Reset minimum cached IDE workspaces to default`}
+                    onClick={() =>
+                      updateSettings({
+                        embeddedIdeMinCachedWorkspaces:
+                          DEFAULT_UNIFIED_SETTINGS.embeddedIdeMinCachedWorkspaces,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <Select
+                  value={String(settings.embeddedIdeMinCachedWorkspaces)}
+                  onValueChange={(value) => {
+                    const parsed = Number(value);
+                    if (Number.isInteger(parsed)) {
+                      updateSettings({ embeddedIdeMinCachedWorkspaces: parsed });
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="w-full sm:w-40"
+                    aria-label={gt`Minimum cached IDE workspaces`}
+                  >
+                    <SelectValue>{String(settings.embeddedIdeMinCachedWorkspaces)}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup align="end" alignItemWithTrigger={false}>
+                    {[3, 5, 8, 12, 20].map((count) => (
+                      <SelectItem hideIndicator key={count} value={String(count)}>
+                        {String(count)}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              }
+            />
+            <SettingsRow
+              {...setting("embedded-ide-keep-alive-hours")}
+              description={
+                <T>
+                  Keep every VS Code workspace accessed within this window open so integrated
+                  terminals and editor state are not closed.
+                </T>
+              }
+              resetAction={
+                settings.embeddedIdeKeepAliveHours !==
+                DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveHours ? (
+                  <SettingResetButton
+                    ariaLabel={gt`Reset IDE workspace keep-alive window to default`}
+                    onClick={() =>
+                      updateSettings({
+                        embeddedIdeKeepAliveHours:
+                          DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveHours,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <Select
+                  value={String(settings.embeddedIdeKeepAliveHours)}
+                  onValueChange={(value) => {
+                    const parsed = Number(value);
+                    if (Number.isInteger(parsed)) {
+                      updateSettings({ embeddedIdeKeepAliveHours: parsed });
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="w-full sm:w-40"
+                    aria-label={gt`IDE workspace keep-alive window`}
+                  >
+                    <SelectValue>
+                      {settings.embeddedIdeKeepAliveHours === 0
+                        ? gt`Count only`
+                        : settings.embeddedIdeKeepAliveHours === 168
+                          ? gt`7 days`
+                          : gt`${settings.embeddedIdeKeepAliveHours} hours`}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup align="end" alignItemWithTrigger={false}>
+                    <SelectItem hideIndicator value="0">
+                      {gt`Count only`}
+                    </SelectItem>
+                    <SelectItem hideIndicator value="12">
+                      {gt`12 hours`}
+                    </SelectItem>
+                    <SelectItem hideIndicator value="24">
+                      {gt`24 hours`}
+                    </SelectItem>
+                    <SelectItem hideIndicator value="48">
+                      {gt`48 hours`}
+                    </SelectItem>
+                    <SelectItem hideIndicator value="72">
+                      {gt`72 hours`}
+                    </SelectItem>
+                    <SelectItem hideIndicator value="168">
+                      {gt`7 days`}
+                    </SelectItem>
+                  </SelectPopup>
+                </Select>
+              }
+            />
+          </>
+        ) : null}
         <SettingsRow
           {...setting("language")}
           description={<T>System default follows your browser or OS language.</T>}

@@ -977,6 +977,18 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("vscode ide editor embed side chat split serve-web")],
   },
   {
+    id: "embedded-ide-min-cached",
+    title: msg("Minimum cached IDE workspaces"),
+    to: "/settings/general",
+    searchTerms: [msg("vscode ide cache keep alive workspaces memory lru")],
+  },
+  {
+    id: "embedded-ide-keep-alive-hours",
+    title: msg("IDE workspace keep-alive window"),
+    to: "/settings/general",
+    searchTerms: [msg("vscode ide keep alive hours terminal state persist 48")],
+  },
+  {
     id: "time-format",
     title: msg("Time format"),
     to: "/settings/general",
@@ -1872,7 +1884,14 @@ const SETTINGS_SUBSECTIONS = {
   },
   display: {
     title: msg("Display"),
-    rows: ["usage-limits-show-used", "embedded-ide-enabled", "language", "time-format"],
+    rows: [
+      "usage-limits-show-used",
+      "embedded-ide-enabled",
+      "embedded-ide-min-cached",
+      "embedded-ide-keep-alive-hours",
+      "language",
+      "time-format",
+    ],
   },
   composer: {
     title: msg("Composer"),

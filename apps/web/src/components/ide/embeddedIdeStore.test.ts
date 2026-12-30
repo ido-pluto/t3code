@@ -5,6 +5,7 @@ import { clampIdeWidthPercent, ideWorkspaceKey, useEmbeddedIdeStore } from "./em
 
 const ENV_A = EnvironmentId.make("env-a");
 const ENV_B = EnvironmentId.make("env-b");
+const HOUR_MS = 3_600_000;
 
 describe("embeddedIdeStore", () => {
   beforeEach(() => {
@@ -22,20 +23,56 @@ describe("embeddedIdeStore", () => {
     expect(clampIdeWidthPercent(55.4)).toBe(55);
   });
 
-  it("caches up to 5 workspaces in LRU order and toggles cleanly", () => {
+  it("keeps all workspaces accessed within 48h alive even past the minimum count, and evicts stale ones once past 48h", () => {
     const store = useEmbeddedIdeStore.getState();
-    for (let i = 1; i <= 6; i += 1) {
-      store.openWorkspace(ENV_A, `/workspace/project-${i}`);
-    }
-    const state = useEmbeddedIdeStore.getState();
-    expect(state.isOpen).toBe(true);
-    expect(state.workspaces).toHaveLength(5);
-    expect(state.activeKey).toBe(ideWorkspaceKey(ENV_A, "/workspace/project-6"));
+    const t0 = 1_700_000_000_000;
 
-    // Toggling the active workspace closes the pane while keeping cached workspaces alive.
-    store.toggleWorkspace(ENV_A, "/workspace/project-6");
+    // Open 7 workspaces within the 48h window: none should be evicted so terminals stay alive.
+    for (let i = 1; i <= 7; i += 1) {
+      store.openWorkspace(ENV_A, `/workspace/project-${i}`, {
+        policy: { minCachedWorkspaces: 5, keepAliveHours: 48 },
+        now: t0 + i * 1_000,
+      });
+    }
+    expect(useEmbeddedIdeStore.getState().workspaces).toHaveLength(7);
+
+    // 49 hours later, opening a new workspace evicts only stale workspaces down to the minimum of 5.
+    const tAfter49h = t0 + 49 * HOUR_MS;
+    store.openWorkspace(ENV_A, "/workspace/project-8", {
+      policy: { minCachedWorkspaces: 5, keepAliveHours: 48 },
+      now: tAfter49h,
+    });
+    const state = useEmbeddedIdeStore.getState();
+    expect(state.workspaces).toHaveLength(5);
+    expect(state.activeKey).toBe(ideWorkspaceKey(ENV_A, "/workspace/project-8"));
+    expect(state.workspaces.map((entry) => entry.folderPath)).toEqual([
+      "/workspace/project-4",
+      "/workspace/project-5",
+      "/workspace/project-6",
+      "/workspace/project-7",
+      "/workspace/project-8",
+    ]);
+
+    // Toggling the active workspace hides the pane while keeping cached workspaces alive.
+    store.toggleWorkspace(ENV_A, "/workspace/project-8", { now: tAfter49h + 1_000 });
     expect(useEmbeddedIdeStore.getState().isOpen).toBe(false);
     expect(useEmbeddedIdeStore.getState().workspaces).toHaveLength(5);
+  });
+
+  it("evicts strictly by count when keepAliveHours is 0", () => {
+    const store = useEmbeddedIdeStore.getState();
+    const t0 = 1_700_000_000_000;
+    for (let i = 1; i <= 6; i += 1) {
+      store.openWorkspace(ENV_A, `/workspace/project-${i}`, {
+        policy: { minCachedWorkspaces: 3, keepAliveHours: 0 },
+        now: t0 + i * 1_000,
+      });
+    }
+    expect(useEmbeddedIdeStore.getState().workspaces.map((entry) => entry.folderPath)).toEqual([
+      "/workspace/project-4",
+      "/workspace/project-5",
+      "/workspace/project-6",
+    ]);
   });
 
   it("syncs active workspace across environments only while open", () => {
