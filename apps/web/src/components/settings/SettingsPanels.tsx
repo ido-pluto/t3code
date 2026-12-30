@@ -520,6 +520,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       : []),
     ...(settings.language !== DEFAULT_UNIFIED_SETTINGS.language ? [gt`Language`] : []),
     ...(settings.usageLimitsShowUsed ? [gt`Show usage consumed`] : []),
+    ...(settings.embeddedIdeEnabled ? [gt`Embedded IDE`] : []),
     ...(settings.timestampFormat !== DEFAULT_UNIFIED_SETTINGS.timestampFormat
       ? [gt`Time format`]
       : []),
@@ -733,6 +734,8 @@ export function useSettingsRestore(onRestored?: () => void) {
       mathRenderingEnabled: DEFAULT_UNIFIED_SETTINGS.mathRenderingEnabled,
       language: DEFAULT_UNIFIED_SETTINGS.language,
       usageLimitsShowUsed: DEFAULT_UNIFIED_SETTINGS.usageLimitsShowUsed,
+      embeddedIdeEnabled: DEFAULT_UNIFIED_SETTINGS.embeddedIdeEnabled,
+      embeddedIdeAdapter: DEFAULT_UNIFIED_SETTINGS.embeddedIdeAdapter,
       timestampFormat: DEFAULT_UNIFIED_SETTINGS.timestampFormat,
       notificationMode: DEFAULT_UNIFIED_SETTINGS.notificationMode,
       hostRequestNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.hostRequestNotificationsEnabled,
@@ -1235,6 +1238,36 @@ export function GeneralSettingsPanel() {
                 updateSettings({ usageLimitsShowUsed: Boolean(checked) })
               }
               aria-label={gt`Show usage consumed`}
+            />
+          }
+        />
+        <SettingsRow
+          {...setting("embedded-ide-enabled")}
+          description={
+            <T>
+              Embed VS Code directly inside T3 Code beside the chat pane (works on local and remote
+              environments via code serve-web).
+            </T>
+          }
+          resetAction={
+            settings.embeddedIdeEnabled !== DEFAULT_UNIFIED_SETTINGS.embeddedIdeEnabled ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset embedded IDE setting to default`}
+                onClick={() =>
+                  updateSettings({
+                    embeddedIdeEnabled: DEFAULT_UNIFIED_SETTINGS.embeddedIdeEnabled,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.embeddedIdeEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ embeddedIdeEnabled: Boolean(checked) })
+              }
+              aria-label={gt`Embedded IDE`}
             />
           }
         />

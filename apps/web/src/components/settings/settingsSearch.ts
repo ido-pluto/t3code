@@ -971,6 +971,12 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("usage limits bars direction used remaining quota percent")],
   },
   {
+    id: "embedded-ide-enabled",
+    title: msg("Embedded IDE"),
+    to: "/settings/general",
+    searchTerms: [msg("vscode ide editor embed side chat split serve-web")],
+  },
+  {
     id: "time-format",
     title: msg("Time format"),
     to: "/settings/general",
@@ -1864,7 +1870,10 @@ const SETTINGS_SUBSECTIONS = {
       "quit-confirmation",
     ],
   },
-  display: { title: msg("Display"), rows: ["usage-limits-show-used", "language", "time-format"] },
+  display: {
+    title: msg("Display"),
+    rows: ["usage-limits-show-used", "embedded-ide-enabled", "language", "time-format"],
+  },
   composer: {
     title: msg("Composer"),
     rows: [

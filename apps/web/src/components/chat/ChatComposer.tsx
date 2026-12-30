@@ -246,6 +246,7 @@ import {
   ComposerContextActionsContext,
   composerContextRecordsFromDraft,
 } from "../composerContextPresentation";
+import { ComposerIdeContextChip } from "../ide/ComposerIdeContextChip";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import {
   collectInlineContextIds,
@@ -5405,6 +5406,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 )}
                 {composerAttachmentMediaRow}
                 {composerAttachmentFileList}
+                {!isComposerCollapsedMobile ? (
+                  <ComposerIdeContextChip environmentId={environmentId} />
+                ) : null}
               </div>
 
               <div

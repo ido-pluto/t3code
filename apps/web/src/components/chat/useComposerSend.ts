@@ -115,7 +115,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { startComposerTurn, threadEnvironment } from "../../state/threads";
 import { vcsEnvironment } from "../../state/vcs";
 import { runMobileComposerTransition } from "./draftHeroTransition";
-import { useClientSettingsHydrated } from "../../hooks/useSettings";
+import { getClientSettings, useClientSettingsHydrated } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { environmentPresentations } from "../../state/presentation";
 import {
@@ -184,6 +184,8 @@ import type { useLocalDispatchState } from "./useLocalDispatchState";
 import type { usePendingThreadRequests } from "./usePendingThreadRequests";
 import type { useQueuedRunEdit } from "./useQueuedRunEdit";
 import type { useTimelineFollow } from "./useTimelineFollow";
+import { useEmbeddedIdeStore } from "../ide/embeddedIdeStore";
+import { prependIdeContextToPrompt } from "../ide/ideContextPrompt";
 import type { useUsageLimitsPanel } from "./useUsageLimitsPanel";
 import type { useWorktreeSetup } from "./useWorktreeSetup";
 
@@ -1241,12 +1243,22 @@ export function useComposerSend(input: ComposerSendInput) {
     );
     const messageIdForSend = newMessageId();
     const messageCreatedAt = new Date().toISOString();
+    const ideState = useEmbeddedIdeStore.getState();
+    const rawPromptText = messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT;
+    const promptWithIdeContext =
+      getClientSettings().embeddedIdeEnabled &&
+      ideState.isOpen &&
+      ideState.includeIdeContext &&
+      ideState.editorContextEnvironmentId === environmentId &&
+      ideState.editorContext !== null
+        ? prependIdeContextToPrompt(rawPromptText, ideState.editorContext)
+        : rawPromptText;
     const outgoingMessageText = formatOutgoingPrompt({
       provider: ctxSelectedProvider,
       model: ctxSelectedModel,
       models: ctxSelectedProviderModels,
       effort: ctxSelectedPromptEffort,
-      text: messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+      text: promptWithIdeContext,
     });
     if (
       isCurrentRouteThread() &&

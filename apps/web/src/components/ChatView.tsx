@@ -412,6 +412,7 @@ import {
   ThreadPanelHeaderControl,
   WorkspaceTitlebarControls,
 } from "./chat/PanelLayoutControls";
+import { EmbeddedIdeToggleButton } from "./ide/EmbeddedIdeToggleButton";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
@@ -4190,6 +4191,10 @@ export default function ChatView(props: ChatViewProps) {
       onToggleMaximized={toggleRightPanelMaximizedStable}
       maximizeShortcutLabel={rightPanelMaximizeShortcutLabel}
     >
+      <EmbeddedIdeToggleButton
+        environmentId={activeThread.environmentId}
+        workspacePath={gitCwd ?? activeWorkspaceRoot ?? null}
+      />
       {panelToggleControls}
     </WorkspaceTitlebarControls>
   );

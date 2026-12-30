@@ -13,6 +13,7 @@ import { T, useMessages } from "gt-react";
 import { useEffect, useState } from "react";
 
 import ChatView from "./ChatView";
+import { EmbeddedIdeSplitShell } from "./ide/EmbeddedIdeSplitShell";
 import { PoppedOutThreadState } from "./ThreadPopoutHost";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
 import {
@@ -287,7 +288,9 @@ export function ThreadRouteView({
       inert={inert}
     >
       <BackgroundThreadContext value={background}>
-        <HiddenThreadContext value={background}>{view}</HiddenThreadContext>
+        <HiddenThreadContext value={background}>
+          <EmbeddedIdeSplitShell>{view}</EmbeddedIdeSplitShell>
+        </HiddenThreadContext>
       </BackgroundThreadContext>
       {background ? null : redirect}
     </SidebarInset>

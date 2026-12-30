@@ -1,0 +1,25 @@
+{
+  "name": "t3code-ide-bridge",
+  "displayName": "T3 Code IDE Bridge",
+  "version": "0.1.0",
+  "description": "Connects an embedded VS Code instance back to T3 Code for live active-file/selection context, file/diff navigation, terminal execution, debugging, and LSP queries.",
+  "categories": [
+    "Other"
+  ],
+  "publisher": "t3code",
+  "main": "./dist/extension.cjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  }
+}

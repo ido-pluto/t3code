@@ -487,6 +487,12 @@ const T3_MCP_TOOL_DEFINITIONS = {
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
   t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
+  ide_open_file: tool(["Open", "Opening", "Opened", "a file in VS Code"], "browser"),
+  ide_open_diff: tool(["Open", "Opening", "Opened", "a diff in VS Code"], "browser"),
+  ide_run_terminal: tool(["Run", "Running", "Ran", "a VS Code terminal command"], "browser"),
+  ide_debug_start: tool(["Start", "Starting", "Started", "debugging in VS Code"], "browser"),
+  ide_diagnostics: tool(["Read", "Reading", "Read", "VS Code diagnostics"], "browser"),
+  ide_symbol_locations: tool(["Search", "Searching", "Searched", "VS Code symbols"], "browser"),
   tool_search: tool(["Search", "Searching", "Searched", "T3 tools"], "tool-search"),
 } satisfies Record<string, T3McpToolDefinition>;
 
