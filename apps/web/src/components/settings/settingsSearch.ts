@@ -971,6 +971,14 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("usage limits bars direction used remaining quota percent")],
   },
   {
+    id: "usage-limits-always-visible",
+    title: msg("Live usage limit indicator"),
+    to: "/settings/general",
+    searchTerms: [
+      msg("usage limits bar meter indicator sidebar status always visible weekly quota"),
+    ],
+  },
+  {
     id: "time-format",
     title: msg("Time format"),
     to: "/settings/general",
@@ -1864,7 +1872,10 @@ const SETTINGS_SUBSECTIONS = {
       "quit-confirmation",
     ],
   },
-  display: { title: msg("Display"), rows: ["usage-limits-show-used", "language", "time-format"] },
+  display: {
+    title: msg("Display"),
+    rows: ["usage-limits-show-used", "usage-limits-always-visible", "language", "time-format"],
+  },
   composer: {
     title: msg("Composer"),
     rows: [

@@ -520,6 +520,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       : []),
     ...(settings.language !== DEFAULT_UNIFIED_SETTINGS.language ? [gt`Language`] : []),
     ...(settings.usageLimitsShowUsed ? [gt`Show usage consumed`] : []),
+    ...(settings.usageLimitsAlwaysVisible ? [gt`Live usage limit indicator`] : []),
     ...(settings.timestampFormat !== DEFAULT_UNIFIED_SETTINGS.timestampFormat
       ? [gt`Time format`]
       : []),
@@ -733,6 +734,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       mathRenderingEnabled: DEFAULT_UNIFIED_SETTINGS.mathRenderingEnabled,
       language: DEFAULT_UNIFIED_SETTINGS.language,
       usageLimitsShowUsed: DEFAULT_UNIFIED_SETTINGS.usageLimitsShowUsed,
+      usageLimitsAlwaysVisible: DEFAULT_UNIFIED_SETTINGS.usageLimitsAlwaysVisible,
       timestampFormat: DEFAULT_UNIFIED_SETTINGS.timestampFormat,
       notificationMode: DEFAULT_UNIFIED_SETTINGS.notificationMode,
       hostRequestNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.hostRequestNotificationsEnabled,
@@ -1235,6 +1237,37 @@ export function GeneralSettingsPanel() {
                 updateSettings({ usageLimitsShowUsed: Boolean(checked) })
               }
               aria-label={gt`Show usage consumed`}
+            />
+          }
+        />
+        <SettingsRow
+          {...setting("usage-limits-always-visible")}
+          description={
+            <T>
+              Fill the sidebar Usage icon from bottom to top based on weekly usage for the active
+              provider; hover for remaining quota and reset time, or click to open Usage limits.
+            </T>
+          }
+          resetAction={
+            settings.usageLimitsAlwaysVisible !==
+            DEFAULT_UNIFIED_SETTINGS.usageLimitsAlwaysVisible ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset live usage limit indicator to default`}
+                onClick={() =>
+                  updateSettings({
+                    usageLimitsAlwaysVisible: DEFAULT_UNIFIED_SETTINGS.usageLimitsAlwaysVisible,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.usageLimitsAlwaysVisible}
+              onCheckedChange={(checked) =>
+                updateSettings({ usageLimitsAlwaysVisible: Boolean(checked) })
+              }
+              aria-label={gt`Live usage limit indicator`}
             />
           }
         />

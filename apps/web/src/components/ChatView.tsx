@@ -412,6 +412,7 @@ import {
   ThreadPanelHeaderControl,
   WorkspaceTitlebarControls,
 } from "./chat/PanelLayoutControls";
+import { ActiveUsageTargetSync } from "./usage/activeUsageTargetStore";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
@@ -4214,6 +4215,14 @@ export default function ChatView(props: ChatViewProps) {
       ref={setWorkspaceLayoutElement}
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
     >
+      {!embedded && !poppedOut && !backgroundThread ? (
+        <ActiveUsageTargetSync
+          environmentId={activeThread.environmentId}
+          providerInstanceId={activeProviderInstanceId}
+          model={activeUsageModel}
+          cwd={gitCwd}
+        />
+      ) : null}
       {embedded ? null : (
         <DeviceSetupDialogHost threadKey={activeThreadKey} threadRef={activeThreadRef} />
       )}
