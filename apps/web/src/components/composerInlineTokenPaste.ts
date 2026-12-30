@@ -1,6 +1,11 @@
+import {
+  detectPastedCodeLanguage,
+  wrapCodeAsMarkdownFence,
+} from "@t3tools/client-runtime/composer-editor/smart-code-paste";
 import { ComposerContextId, type ComposerContextRecord } from "@t3tools/contracts/composerContext";
 import type { ComposerContextClipboardFragment } from "@t3tools/contracts/composerContextClipboard";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { composerCodeBlockRanges } from "@t3tools/shared/composerCodeFence";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   decodeComposerContextFragment,
@@ -32,8 +37,19 @@ export function readPastedComposerClipboard(
   plainTextOnly = false,
 ) {
   const plain = readPastedPlainText(clipboardData);
-  if (plainTextOnly || !plain) return { text: plain, context: null, hasCopiedContext: false };
+  if (plainTextOnly || !plain) {
+    return {
+      text: plain,
+      plainText: plain,
+      context: null,
+      hasCopiedContext: false,
+      plainTextOnly,
+      html: "",
+      vscodeEditorData: "",
+    };
+  }
   const html = clipboardData.getData("text/html");
+  const vscodeEditorData = clipboardData.getData("vscode-editor-data");
   const text = restorePastedMarkdownLinks(plain, html);
   const copied =
     decodeComposerContextFragment(clipboardData.getData(COMPOSER_CONTEXT_CLIPBOARD_MIME)) ??
@@ -42,7 +58,17 @@ export function readPastedComposerClipboard(
   const source =
     copied?.source ??
     (threads.records[0] ? { environmentId: threads.records[0].environmentId } : null);
-  if (source === null) return { text, context: null, hasCopiedContext: false };
+  if (source === null) {
+    return {
+      text,
+      plainText: plain,
+      context: null,
+      hasCopiedContext: false,
+      plainTextOnly: false,
+      html,
+      vscodeEditorData,
+    };
+  }
   const pastedIds = new Set<string>(
     collectComposerContextReferences(threads.text).map((occurrence) => occurrence.contextId),
   );
@@ -65,10 +91,80 @@ export function readPastedComposerClipboard(
   };
   const hasCopiedContext =
     copied?.records.some((record) => pastedIds.has(record.contextId)) ?? false;
-  return { text, context, hasCopiedContext };
+  return {
+    text,
+    plainText: plain,
+    context,
+    hasCopiedContext,
+    plainTextOnly: false,
+    html,
+    vscodeEditorData,
+  };
 }
 
 export type PastedComposerClipboard = ReturnType<typeof readPastedComposerClipboard>;
+
+export function maybeWrapPastedCodeBlock(
+  paste: PastedComposerClipboard,
+  text: string,
+  options?: {
+    readonly allowSingleLine?: boolean | undefined;
+    readonly prependNewline?: boolean | undefined;
+    readonly appendNewline?: boolean | undefined;
+  },
+): string {
+  if (paste.plainTextOnly || paste.hasCopiedContext || (paste.context?.records.length ?? 0) > 0) {
+    return text;
+  }
+  // Detect and fence the un-linkified plain text so HTML link restoration never corrupts code.
+  const source = paste.plainText || text;
+  const detectedLanguage = detectPastedCodeLanguage({
+    text: source,
+    html: paste.html,
+    vscodeEditorData: paste.vscodeEditorData,
+    allowSingleLine: options?.allowSingleLine,
+  });
+  if (!detectedLanguage) return text;
+  return wrapCodeAsMarkdownFence(source, detectedLanguage, {
+    prependNewline: options?.prependNewline,
+    appendNewline: options?.appendNewline,
+  });
+}
+
+/**
+ * Wraps detected pasted code for raw-markdown insertion (used when pasting outside Tiptap's
+ * focused paste handler, e.g. global unfocused paste). Skips wrapping inside existing code blocks.
+ */
+export function wrapPastedCodeAtPromptOffset(
+  paste: PastedComposerClipboard,
+  text: string,
+  options: {
+    readonly prompt: string;
+    readonly cursor: number;
+    readonly continuesOnNewLineBase: boolean;
+  },
+): string {
+  const { prompt, cursor, continuesOnNewLineBase } = options;
+  const insideCodeBlock = composerCodeBlockRanges(prompt).some(
+    (range) => cursor > range.start && cursor < range.end,
+  );
+  if (insideCodeBlock) return text;
+
+  const lastNewline = cursor === 0 ? -1 : prompt.lastIndexOf("\n", cursor - 1);
+  const nextNewline = prompt.indexOf("\n", cursor);
+  const lineBefore = prompt.slice(lastNewline + 1, cursor);
+  const lineAfter = prompt.slice(cursor, nextNewline === -1 ? prompt.length : nextNewline);
+  const startsWithNewline = /^\r?\n/.test(text);
+  const startsFreshLine =
+    lineBefore.trim().length === 0 || continuesOnNewLineBase || startsWithNewline;
+  const alreadyContinuesOnNewLine = continuesOnNewLineBase && !startsWithNewline;
+
+  return maybeWrapPastedCodeBlock(paste, text, {
+    allowSingleLine: startsFreshLine && lineAfter.trim().length === 0,
+    prependNewline: !alreadyContinuesOnNewLine && !startsWithNewline && lineBefore.length > 0,
+    appendNewline: lineAfter.length > 0,
+  });
+}
 
 export function importPastedComposerText(
   { text: pastedText, context: fragment }: PastedComposerClipboard,

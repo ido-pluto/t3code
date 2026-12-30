@@ -187,6 +187,7 @@ import {
 import { composerCodeBlockHighlight } from "./composerCodeBlockHighlight";
 import {
   importPastedComposerText,
+  maybeWrapPastedCodeBlock,
   type PastedComposerClipboard,
   readPastedPlainText,
   readPastedComposerClipboard,
@@ -1668,22 +1669,44 @@ function ComposerPromptEditorTiptapInner(
       token?.type === "mention" ||
       (token?.type === "skill" && skillLabelFor(token.value) !== null) ||
       (token?.type === "model" && isKnownModel(token.instanceId, token.model));
-    const lastToken = tokens.at(-1);
-    if (isChip(lastToken) && lastToken?.end === text.length) {
-      text += " ";
-    }
-    if (!onNewLine && isChip(tokens[0]) && tokens[0]?.start === 0) {
-      const map = serializeEditorDoc(view.state.doc);
-      const offset = flatToMarkdown(map, pmToFlat(map, view.state.selection.from));
-      if (offset > 0 && !/\s/.test(map.value[offset - 1]!)) text = ` ${text}`;
-    }
-    const { $from } = view.state.selection;
+    const { $from, $to } = view.state.selection;
     const lineBefore = onNewLine
       ? ""
       : $from.parent.textBetween(0, $from.parentOffset, undefined, "\uFFFC");
+    const lineAfter = onNewLine
+      ? ""
+      : $to.parent.textBetween($to.parentOffset, $to.parent.content.size, undefined, "\uFFFC");
     const literalLength = literalText
       ? 0
       : pastedPathQueryLength(lineBefore, text, readCallbacks().isPathQueryActive?.());
+    // Ignore `@Override`, `@media`, `@pytest.mark.skip`, etc., while preserving file mentions (`@src/foo.ts`, `@README.md`).
+    const isFileLikeMention = (value: string) =>
+      value.includes("/") ||
+      /\.(?:tsx?|jsx?|mjs|cjs|json|md|css|scss|html|xml|ya?ml|toml|py|rs|go|java|kt|swift|rb|php|sh|sql|txt|env|lock)$/iu.test(
+        value,
+      );
+    const hasNonDecoratorChip = tokens.some(
+      (token) => isChip(token) && (token.type !== "mention" || isFileLikeMention(token.value)),
+    );
+    const wrappedText =
+      richText && !literalText && !literalLength && !hasNonDecoratorChip
+        ? maybeWrapPastedCodeBlock(paste, text, {
+            allowSingleLine: lineBefore.trim().length === 0 && lineAfter.trim().length === 0,
+          })
+        : text;
+    if (wrappedText !== text) {
+      text = wrappedText;
+    } else {
+      const lastToken = tokens.at(-1);
+      if (isChip(lastToken) && lastToken?.end === text.length) {
+        text += " ";
+      }
+      if (!onNewLine && isChip(tokens[0]) && tokens[0]?.start === 0) {
+        const map = serializeEditorDoc(view.state.doc);
+        const offset = flatToMarkdown(map, pmToFlat(map, view.state.selection.from));
+        if (offset > 0 && !/\s/.test(map.value[offset - 1]!)) text = ` ${text}`;
+      }
+    }
     const editorInstance = (view.dom as TiptapEditorHTMLElement).editor;
     if (editorInstance) {
       const $paste = onNewLine ? view.state.doc.resolve(newLineAt) : view.state.selection.$from;

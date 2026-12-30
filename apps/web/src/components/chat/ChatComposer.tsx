@@ -29,6 +29,7 @@ import {
   type PastedComposerClipboard,
   readPastedComposerClipboard,
   readPastedPlainText,
+  wrapPastedCodeAtPromptOffset,
 } from "../composerInlineTokenPaste";
 import {
   createPendingUserInputVoicePersistentDraft,
@@ -3725,9 +3726,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ) {
       return false;
     }
-    if (options?.clipboardPaste) {
-      text = importPastedComposerText(options.clipboardPaste, importContextFragment);
-    }
     const prompt = promptRef.current;
     const cursor =
       position === "cursor"
@@ -3735,12 +3733,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         : position === "end"
           ? prompt.length
           : position;
-    const continuesOnNewLine =
+    const continuesOnNewLineBase =
       cursor === prompt.length &&
       settings.composerRichTextEnabled &&
       !isLiteralPendingAnswer &&
-      !/^\r?\n/.test(text) &&
       endsWithDividerOrClosedCodeBlock(prompt);
+    if (options?.clipboardPaste) {
+      text = importPastedComposerText(options.clipboardPaste, importContextFragment);
+      if (settings.composerRichTextEnabled && !isLiteralPendingAnswer) {
+        text = wrapPastedCodeAtPromptOffset(options.clipboardPaste, text, {
+          prompt,
+          cursor,
+          continuesOnNewLineBase,
+        });
+      }
+    }
+    const continuesOnNewLine = continuesOnNewLineBase && !/^\r?\n/.test(text);
     const boundary = options?.ensureLeadingBoundary
       ? leadingBoundary(prompt, cursor)
       : continuesOnNewLine
