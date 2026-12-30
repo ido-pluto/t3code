@@ -85,6 +85,24 @@ export function resolveUsageIndicatorTone(
   return "normal";
 }
 
+/**
+ * Computes sequential left-to-right fill ratios (`0..1`) for the 3 ascending usage meter bars
+ * (shortest bar: 0–33.3%, middle bar: 33.3–66.7%, tallest bar: 66.7–100%).
+ */
+export function resolveUsageMeterBarFills(
+  usedPercent: number | null,
+): readonly [number, number, number] {
+  if (usedPercent === null || !Number.isFinite(usedPercent) || usedPercent <= 0) {
+    return [0, 0, 0];
+  }
+  const scaled = (Math.min(100, Math.max(0, usedPercent)) / 100) * 3;
+  return [
+    Math.min(1, Math.max(0, scaled)),
+    Math.min(1, Math.max(0, scaled - 1)),
+    Math.min(1, Math.max(0, scaled - 2)),
+  ];
+}
+
 export function resolveSidebarUsageIndicator(input: {
   readonly target: ActiveUsageTarget | null;
   readonly providers: readonly ServerProvider[];

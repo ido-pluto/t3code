@@ -16,13 +16,20 @@ import { providerClients } from "../settings/providerDriverMeta";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import { useActiveUsageTargetStore } from "./activeUsageTargetStore";
-import { resolveSidebarUsageIndicator, type UsageIndicatorTone } from "./usageLimitIndicator.logic";
+import {
+  resolveSidebarUsageIndicator,
+  resolveUsageMeterBarFills,
+  type UsageIndicatorTone,
+} from "./usageLimitIndicator.logic";
 import { readUsagePagePreferences, saveUsagePagePreferences } from "./usagePagePreferences";
 
 const EMPTY_USAGE_LIMIT_SOURCES: UsageLimitSourceSnapshots = [];
-// Vertical ink span of the 3 Lucide ChartNoAxesColumn bars (y=3..21 with 2px round caps -> y=2..22).
-const ICON_FILL_BOTTOM_Y = 22;
-const ICON_FILL_SPAN = 20;
+const BAR_STROKE_CAP_RADIUS = 1.125;
+const METER_BARS = [
+  { id: "short", d: "M5 21v-6", x: 0, width: 9, topY: 15, bottomY: 21 },
+  { id: "medium", d: "M12 21V9", x: 8.5, width: 7, topY: 9, bottomY: 21 },
+  { id: "tall", d: "M19 21V3", x: 15.5, width: 8.5, topY: 3, bottomY: 21 },
+] as const;
 
 function indicatorFillClass(tone: UsageIndicatorTone): string {
   switch (tone) {
@@ -38,9 +45,9 @@ function indicatorFillClass(tone: UsageIndicatorTone): string {
 }
 
 /**
- * The original 3-bar Usage icon filled smoothly from bottom (0% used / free) to top
- * (100% used / exhausted) so usage status is visible at a glance without adding clutter
- * or duplicating circular icons in the sidebar footer.
+ * The original 3-bar Usage icon filled progressively from left to right (short → medium → tall
+ * bar) as weekly capacity is consumed, so usage reads naturally like a signal/level meter without
+ * adding clutter or duplicating circular icons in the sidebar footer.
  */
 function UsageMeterBarsIcon({
   usedPercent,
@@ -49,10 +56,8 @@ function UsageMeterBarsIcon({
   readonly usedPercent: number | null;
   readonly tone: UsageIndicatorTone;
 }) {
-  const clipId = useId();
-  const clamped = usedPercent === null ? 0 : Math.min(100, Math.max(0, usedPercent));
-  const fillHeight = clamped > 0 ? Math.max(2.5, (clamped / 100) * ICON_FILL_SPAN) : 0;
-  const fillY = ICON_FILL_BOTTOM_Y - fillHeight;
+  const baseClipId = useId();
+  const barFills = resolveUsageMeterBarFills(usedPercent);
 
   return (
     <svg
@@ -66,34 +71,46 @@ function UsageMeterBarsIcon({
       className="size-4 shrink-0"
     >
       <defs>
-        <clipPath id={clipId}>
-          <rect x="0" y={fillY} width="24" height={fillHeight} />
-        </clipPath>
+        {METER_BARS.map((bar, index) => {
+          const fill = barFills[index] ?? 0;
+          if (fill <= 0 || fill >= 0.99) return null;
+          const inkBottom = bar.bottomY + BAR_STROKE_CAP_RADIUS;
+          const inkHeight = bar.bottomY - bar.topY + BAR_STROKE_CAP_RADIUS * 2;
+          const rectHeight = Math.max(2.25, fill * inkHeight);
+          return (
+            <clipPath key={bar.id} id={`${baseClipId}-${bar.id}`}>
+              <rect x={bar.x} y={inkBottom - rectHeight} width={bar.width} height={rectHeight} />
+            </clipPath>
+          );
+        })}
       </defs>
       {/* Base silhouette (unfilled / available capacity) */}
       <g className={usedPercent === null ? "text-muted-foreground/70" : "text-muted-foreground/35"}>
-        <path d="M5 21v-6" />
-        <path d="M12 21V9" />
-        <path d="M19 21V3" />
+        {METER_BARS.map((bar) => (
+          <path key={bar.id} d={bar.d} />
+        ))}
       </g>
-      {/* Active fill rising from bottom to top as usage is consumed */}
-      {fillHeight > 0 ? (
-        <g
-          clipPath={`url(#${clipId})`}
-          className={cn("transition-colors", indicatorFillClass(tone))}
-        >
-          <path d="M5 21v-6" />
-          <path d="M12 21V9" />
-          <path d="M19 21V3" />
-        </g>
-      ) : null}
+      {/* Active fill progressing left-to-right from shortest bar to tallest bar */}
+      <g className={cn("transition-colors", indicatorFillClass(tone))}>
+        {METER_BARS.map((bar, index) => {
+          const fill = barFills[index] ?? 0;
+          if (fill <= 0) return null;
+          return (
+            <path
+              key={bar.id}
+              d={bar.d}
+              clipPath={fill < 0.99 ? `url(#${baseClipId}-${bar.id})` : undefined}
+            />
+          );
+        })}
+      </g>
     </svg>
   );
 }
 
 /**
- * Replaces the sidebar's Usage icon with a live bottom-to-top filled meter based on the original
- * 3-bar Usage icon (tracking the active thread's provider weekly limit) when
+ * Replaces the sidebar's Usage icon with a live left-to-right progressive meter based on the
+ * original 3-bar Usage icon (tracking the active thread's provider weekly limit) when
  * `usageLimitsAlwaysVisible` is enabled. Clicking opens the Usage Limits page directly.
  */
 export const UsageLimitRingButton = memo(function UsageLimitRingButton({

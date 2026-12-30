@@ -6,6 +6,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   resolveSidebarUsageIndicator,
   resolveUsageIndicatorTone,
+  resolveUsageMeterBarFills,
 } from "./usageLimitIndicator.logic";
 
 function makeProvider(overrides: Partial<ServerProvider>): ServerProvider {
@@ -142,5 +143,27 @@ describe("resolveSidebarUsageIndicator", () => {
     expect(resolveUsageIndicatorTone(45, "ahead")).toBe("warning");
     expect(resolveUsageIndicatorTone(78, "on")).toBe("warning");
     expect(resolveUsageIndicatorTone(95, "on")).toBe("error");
+  });
+
+  it("fills the 3 usage meter bars sequentially from left (shortest) to right (tallest)", () => {
+    expect(resolveUsageMeterBarFills(null)).toEqual([0, 0, 0]);
+    expect(resolveUsageMeterBarFills(0)).toEqual([0, 0, 0]);
+
+    const low = resolveUsageMeterBarFills(20);
+    expect(low[0]).toBeCloseTo(0.6, 5);
+    expect(low[1]).toBe(0);
+    expect(low[2]).toBe(0);
+
+    const mid = resolveUsageMeterBarFills(50);
+    expect(mid[0]).toBe(1);
+    expect(mid[1]).toBeCloseTo(0.5, 5);
+    expect(mid[2]).toBe(0);
+
+    const high = resolveUsageMeterBarFills(80);
+    expect(high[0]).toBe(1);
+    expect(high[1]).toBe(1);
+    expect(high[2]).toBeCloseTo(0.4, 5);
+
+    expect(resolveUsageMeterBarFills(100)).toEqual([1, 1, 1]);
   });
 });
