@@ -983,10 +983,10 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("vscode ide cache keep alive workspaces memory lru")],
   },
   {
-    id: "embedded-ide-keep-alive-hours",
+    id: "embedded-ide-keep-alive-days",
     title: msg("IDE workspace keep-alive window"),
     to: "/settings/general",
-    searchTerms: [msg("vscode ide keep alive hours terminal state persist 48")],
+    searchTerms: [msg("vscode ide keep alive days week terminal state persist")],
   },
   {
     id: "time-format",
@@ -1888,7 +1888,7 @@ const SETTINGS_SUBSECTIONS = {
       "usage-limits-show-used",
       "embedded-ide-enabled",
       "embedded-ide-min-cached",
-      "embedded-ide-keep-alive-hours",
+      "embedded-ide-keep-alive-days",
       "language",
       "time-format",
     ],

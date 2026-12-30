@@ -1,13 +1,13 @@
 import { ReadAloudPreference } from "./readAloud.ts";
 import {
   DEFAULT_EMBEDDED_IDE_ADAPTER,
-  DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
+  DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
   DEFAULT_EMBEDDED_IDE_MIN_CACHED_WORKSPACES,
   EmbeddedIdeAdapterId,
   MAX_EMBEDDED_IDE_CACHED_WORKSPACES,
-  MAX_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
+  MAX_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
   MIN_EMBEDDED_IDE_CACHED_WORKSPACES,
-  MIN_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
+  MIN_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
 } from "./embeddedIde.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
@@ -501,12 +501,12 @@ export const ClientSettingsSchema = Schema.Struct({
       maximum: MAX_EMBEDDED_IDE_CACHED_WORKSPACES,
     }),
   ).pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_EMBEDDED_IDE_MIN_CACHED_WORKSPACES))),
-  embeddedIdeKeepAliveHours: Schema.Int.check(
+  embeddedIdeKeepAliveDays: Schema.Int.check(
     Schema.isBetween({
-      minimum: MIN_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
-      maximum: MAX_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
+      minimum: MIN_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
+      maximum: MAX_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
     }),
-  ).pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_HOURS))),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_DAYS))),
   effortDisplay: EffortDisplay.pipe(Schema.withDecodingDefault(Effect.succeed("label" as const))),
   loadBalancingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   loadBalancingWeights: LoadBalancingWeights.pipe(Schema.withDecodingDefault(Effect.succeed({}))),

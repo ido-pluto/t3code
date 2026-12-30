@@ -5,7 +5,7 @@ import { clampIdeWidthPercent, ideWorkspaceKey, useEmbeddedIdeStore } from "./em
 
 const ENV_A = EnvironmentId.make("env-a");
 const ENV_B = EnvironmentId.make("env-b");
-const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * 3_600_000;
 
 describe("embeddedIdeStore", () => {
   beforeEach(() => {
@@ -23,24 +23,24 @@ describe("embeddedIdeStore", () => {
     expect(clampIdeWidthPercent(55.4)).toBe(55);
   });
 
-  it("keeps all workspaces accessed within 48h alive even past the minimum count, and evicts stale ones once past 48h", () => {
+  it("keeps all workspaces accessed within 2 days alive even past the minimum count, and evicts stale ones once past 2 days", () => {
     const store = useEmbeddedIdeStore.getState();
     const t0 = 1_700_000_000_000;
 
-    // Open 7 workspaces within the 48h window: none should be evicted so terminals stay alive.
+    // Open 7 workspaces within the 2-day window: none should be evicted so terminals stay alive.
     for (let i = 1; i <= 7; i += 1) {
       store.openWorkspace(ENV_A, `/workspace/project-${i}`, {
-        policy: { minCachedWorkspaces: 5, keepAliveHours: 48 },
+        policy: { minCachedWorkspaces: 5, keepAliveDays: 2 },
         now: t0 + i * 1_000,
       });
     }
     expect(useEmbeddedIdeStore.getState().workspaces).toHaveLength(7);
 
-    // 49 hours later, opening a new workspace evicts only stale workspaces down to the minimum of 5.
-    const tAfter49h = t0 + 49 * HOUR_MS;
+    // After 2 days + 1 hour, opening a new workspace evicts only stale workspaces down to the minimum of 5.
+    const tAfter2Days = t0 + 2 * DAY_MS + 3_600_000;
     store.openWorkspace(ENV_A, "/workspace/project-8", {
-      policy: { minCachedWorkspaces: 5, keepAliveHours: 48 },
-      now: tAfter49h,
+      policy: { minCachedWorkspaces: 5, keepAliveDays: 2 },
+      now: tAfter2Days,
     });
     const state = useEmbeddedIdeStore.getState();
     expect(state.workspaces).toHaveLength(5);
@@ -54,17 +54,17 @@ describe("embeddedIdeStore", () => {
     ]);
 
     // Toggling the active workspace hides the pane while keeping cached workspaces alive.
-    store.toggleWorkspace(ENV_A, "/workspace/project-8", { now: tAfter49h + 1_000 });
+    store.toggleWorkspace(ENV_A, "/workspace/project-8", { now: tAfter2Days + 1_000 });
     expect(useEmbeddedIdeStore.getState().isOpen).toBe(false);
     expect(useEmbeddedIdeStore.getState().workspaces).toHaveLength(5);
   });
 
-  it("evicts strictly by count when keepAliveHours is 0", () => {
+  it("evicts strictly by count when keepAliveDays is 0", () => {
     const store = useEmbeddedIdeStore.getState();
     const t0 = 1_700_000_000_000;
     for (let i = 1; i <= 6; i += 1) {
       store.openWorkspace(ENV_A, `/workspace/project-${i}`, {
-        policy: { minCachedWorkspaces: 3, keepAliveHours: 0 },
+        policy: { minCachedWorkspaces: 3, keepAliveDays: 0 },
         now: t0 + i * 1_000,
       });
     }

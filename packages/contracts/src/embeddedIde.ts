@@ -11,9 +11,9 @@ export const DEFAULT_EMBEDDED_IDE_ADAPTER: EmbeddedIdeAdapterId = "vscode";
 export const MIN_EMBEDDED_IDE_CACHED_WORKSPACES = 1;
 export const MAX_EMBEDDED_IDE_CACHED_WORKSPACES = 50;
 export const DEFAULT_EMBEDDED_IDE_MIN_CACHED_WORKSPACES = 5;
-export const MIN_EMBEDDED_IDE_KEEP_ALIVE_HOURS = 0;
-export const MAX_EMBEDDED_IDE_KEEP_ALIVE_HOURS = 720;
-export const DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_HOURS = 48;
+export const MIN_EMBEDDED_IDE_KEEP_ALIVE_DAYS = 0;
+export const MAX_EMBEDDED_IDE_KEEP_ALIVE_DAYS = 30;
+export const DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_DAYS = 2;
 
 export const EmbeddedIdeAdapterStatusSchema = Schema.Struct({
   id: EmbeddedIdeAdapterId,

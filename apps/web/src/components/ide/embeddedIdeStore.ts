@@ -1,11 +1,11 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
+  DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
   DEFAULT_EMBEDDED_IDE_MIN_CACHED_WORKSPACES,
   MAX_EMBEDDED_IDE_CACHED_WORKSPACES,
-  MAX_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
+  MAX_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
   MIN_EMBEDDED_IDE_CACHED_WORKSPACES,
-  MIN_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
+  MIN_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
   type IdeEditorContext,
 } from "@t3tools/contracts/embeddedIde";
 import { create } from "zustand";
@@ -25,7 +25,7 @@ const safeLocalStorage = (): StateStorage =>
     ? globalThis.localStorage
     : noopStorage;
 
-const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * 3_600_000;
 const DEFAULT_IDE_WIDTH_PERCENT = 62;
 const MIN_IDE_WIDTH_PERCENT = 28;
 const MAX_IDE_WIDTH_PERCENT = 80;
@@ -39,7 +39,7 @@ export interface CachedIdeWorkspace {
 
 export interface IdeWorkspaceRetentionPolicy {
   readonly minCachedWorkspaces: number;
-  readonly keepAliveHours: number;
+  readonly keepAliveDays: number;
 }
 
 export function ideWorkspaceKey(environmentId: EnvironmentId, folderPath: string): string {
@@ -55,20 +55,20 @@ function clampRetentionPolicy(
   policy?: Partial<IdeWorkspaceRetentionPolicy>,
 ): IdeWorkspaceRetentionPolicy {
   const rawMin = policy?.minCachedWorkspaces ?? DEFAULT_EMBEDDED_IDE_MIN_CACHED_WORKSPACES;
-  const rawHours = policy?.keepAliveHours ?? DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_HOURS;
+  const rawDays = policy?.keepAliveDays ?? DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_DAYS;
   const minCachedWorkspaces = Number.isFinite(rawMin)
     ? Math.min(
         MAX_EMBEDDED_IDE_CACHED_WORKSPACES,
         Math.max(MIN_EMBEDDED_IDE_CACHED_WORKSPACES, Math.round(rawMin)),
       )
     : DEFAULT_EMBEDDED_IDE_MIN_CACHED_WORKSPACES;
-  const keepAliveHours = Number.isFinite(rawHours)
+  const keepAliveDays = Number.isFinite(rawDays)
     ? Math.min(
-        MAX_EMBEDDED_IDE_KEEP_ALIVE_HOURS,
-        Math.max(MIN_EMBEDDED_IDE_KEEP_ALIVE_HOURS, Math.round(rawHours)),
+        MAX_EMBEDDED_IDE_KEEP_ALIVE_DAYS,
+        Math.max(MIN_EMBEDDED_IDE_KEEP_ALIVE_DAYS, Math.round(rawDays)),
       )
-    : DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_HOURS;
-  return { minCachedWorkspaces, keepAliveHours };
+    : DEFAULT_EMBEDDED_IDE_KEEP_ALIVE_DAYS;
+  return { minCachedWorkspaces, keepAliveDays };
 }
 
 function currentRetentionPolicy(): IdeWorkspaceRetentionPolicy {
@@ -76,7 +76,7 @@ function currentRetentionPolicy(): IdeWorkspaceRetentionPolicy {
     const settings = getClientSettings();
     return clampRetentionPolicy({
       minCachedWorkspaces: settings.embeddedIdeMinCachedWorkspaces,
-      keepAliveHours: settings.embeddedIdeKeepAliveHours,
+      keepAliveDays: settings.embeddedIdeKeepAliveDays,
     });
   } catch {
     return clampRetentionPolicy();
@@ -120,7 +120,7 @@ interface EmbeddedIdeStoreState {
 }
 
 /**
- * Keeps every workspace accessed within `keepAliveHours` AND at least the `minCachedWorkspaces`
+ * Keeps every workspace accessed within `keepAliveDays` AND at least the `minCachedWorkspaces`
  * most recent workspaces alive so active terminals and editor state are never evicted while in use.
  */
 export function upsertRetainedWorkspace(
@@ -136,7 +136,7 @@ export function upsertRetainedWorkspace(
     ? workspaces.map((entry) => (entry.key === key ? { ...entry, lastUsedAt: now } : entry))
     : [...workspaces, { key, environmentId, folderPath, lastUsedAt: now }];
 
-  const keepAliveMs = policy.keepAliveHours * HOUR_MS;
+  const keepAliveMs = policy.keepAliveDays * DAY_MS;
 
   // Evict least-recently-used stale workspaces while preserving stable array order for mounted views.
   while (next.length > policy.minCachedWorkspaces) {

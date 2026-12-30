@@ -525,7 +525,7 @@ export function useSettingsRestore(onRestored?: () => void) {
     DEFAULT_UNIFIED_SETTINGS.embeddedIdeMinCachedWorkspaces
       ? [gt`Minimum cached IDE workspaces`]
       : []),
-    ...(settings.embeddedIdeKeepAliveHours !== DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveHours
+    ...(settings.embeddedIdeKeepAliveDays !== DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveDays
       ? [gt`IDE workspace keep-alive window`]
       : []),
     ...(settings.timestampFormat !== DEFAULT_UNIFIED_SETTINGS.timestampFormat
@@ -744,7 +744,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       embeddedIdeEnabled: DEFAULT_UNIFIED_SETTINGS.embeddedIdeEnabled,
       embeddedIdeAdapter: DEFAULT_UNIFIED_SETTINGS.embeddedIdeAdapter,
       embeddedIdeMinCachedWorkspaces: DEFAULT_UNIFIED_SETTINGS.embeddedIdeMinCachedWorkspaces,
-      embeddedIdeKeepAliveHours: DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveHours,
+      embeddedIdeKeepAliveDays: DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveDays,
       timestampFormat: DEFAULT_UNIFIED_SETTINGS.timestampFormat,
       notificationMode: DEFAULT_UNIFIED_SETTINGS.notificationMode,
       hostRequestNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.hostRequestNotificationsEnabled,
@@ -1332,7 +1332,7 @@ export function GeneralSettingsPanel() {
               }
             />
             <SettingsRow
-              {...setting("embedded-ide-keep-alive-hours")}
+              {...setting("embedded-ide-keep-alive-days")}
               description={
                 <T>
                   Keep every VS Code workspace accessed within this window open so integrated
@@ -1340,14 +1340,13 @@ export function GeneralSettingsPanel() {
                 </T>
               }
               resetAction={
-                settings.embeddedIdeKeepAliveHours !==
-                DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveHours ? (
+                settings.embeddedIdeKeepAliveDays !==
+                DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveDays ? (
                   <SettingResetButton
                     ariaLabel={gt`Reset IDE workspace keep-alive window to default`}
                     onClick={() =>
                       updateSettings({
-                        embeddedIdeKeepAliveHours:
-                          DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveHours,
+                        embeddedIdeKeepAliveDays: DEFAULT_UNIFIED_SETTINGS.embeddedIdeKeepAliveDays,
                       })
                     }
                   />
@@ -1355,11 +1354,11 @@ export function GeneralSettingsPanel() {
               }
               control={
                 <Select
-                  value={String(settings.embeddedIdeKeepAliveHours)}
+                  value={String(settings.embeddedIdeKeepAliveDays)}
                   onValueChange={(value) => {
                     const parsed = Number(value);
                     if (Number.isInteger(parsed)) {
-                      updateSettings({ embeddedIdeKeepAliveHours: parsed });
+                      updateSettings({ embeddedIdeKeepAliveDays: parsed });
                     }
                   }}
                 >
@@ -1369,31 +1368,30 @@ export function GeneralSettingsPanel() {
                     aria-label={gt`IDE workspace keep-alive window`}
                   >
                     <SelectValue>
-                      {settings.embeddedIdeKeepAliveHours === 0
-                        ? gt`Count only`
-                        : settings.embeddedIdeKeepAliveHours === 168
-                          ? gt`7 days`
-                          : gt`${settings.embeddedIdeKeepAliveHours} hours`}
+                      {settings.embeddedIdeKeepAliveDays === 0
+                        ? gt`Off`
+                        : settings.embeddedIdeKeepAliveDays === 1
+                          ? gt`1 day`
+                          : settings.embeddedIdeKeepAliveDays === 7
+                            ? gt`1 week`
+                            : gt`${settings.embeddedIdeKeepAliveDays} days`}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectPopup align="end" alignItemWithTrigger={false}>
                     <SelectItem hideIndicator value="0">
-                      {gt`Count only`}
+                      {gt`Off`}
                     </SelectItem>
-                    <SelectItem hideIndicator value="12">
-                      {gt`12 hours`}
+                    <SelectItem hideIndicator value="1">
+                      {gt`1 day`}
                     </SelectItem>
-                    <SelectItem hideIndicator value="24">
-                      {gt`24 hours`}
+                    <SelectItem hideIndicator value="2">
+                      {gt`2 days`}
                     </SelectItem>
-                    <SelectItem hideIndicator value="48">
-                      {gt`48 hours`}
+                    <SelectItem hideIndicator value="3">
+                      {gt`3 days`}
                     </SelectItem>
-                    <SelectItem hideIndicator value="72">
-                      {gt`72 hours`}
-                    </SelectItem>
-                    <SelectItem hideIndicator value="168">
-                      {gt`7 days`}
+                    <SelectItem hideIndicator value="7">
+                      {gt`1 week`}
                     </SelectItem>
                   </SelectPopup>
                 </Select>
