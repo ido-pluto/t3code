@@ -4192,6 +4192,7 @@ export default function ChatView(props: ChatViewProps) {
       maximizeShortcutLabel={rightPanelMaximizeShortcutLabel}
     >
       <EmbeddedIdeToggleButton
+        threadId={activeThread.id}
         environmentId={activeThread.environmentId}
         workspacePath={gitCwd ?? activeWorkspaceRoot ?? null}
       />

@@ -1,7 +1,12 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { clampIdeWidthPercent, ideWorkspaceKey, useEmbeddedIdeStore } from "./embeddedIdeStore";
+import {
+  clampIdeWidthPercent,
+  ideThreadKey,
+  ideWorkspaceKey,
+  useEmbeddedIdeStore,
+} from "./embeddedIdeStore";
 
 const ENV_A = EnvironmentId.make("env-a");
 const ENV_B = EnvironmentId.make("env-b");
@@ -13,6 +18,8 @@ describe("embeddedIdeStore", () => {
       isOpen: false,
       ideWidthPercent: 62,
       activeKey: null,
+      activeThreadKey: null,
+      openThreads: {},
       workspaces: [],
     });
   });
@@ -52,11 +59,6 @@ describe("embeddedIdeStore", () => {
       "/workspace/project-7",
       "/workspace/project-8",
     ]);
-
-    // Toggling the active workspace hides the pane while keeping cached workspaces alive.
-    store.toggleWorkspace(ENV_A, "/workspace/project-8", { now: tAfter2Days + 1_000 });
-    expect(useEmbeddedIdeStore.getState().isOpen).toBe(false);
-    expect(useEmbeddedIdeStore.getState().workspaces).toHaveLength(5);
   });
 
   it("evicts strictly by count when keepAliveDays is 0", () => {
@@ -75,15 +77,38 @@ describe("embeddedIdeStore", () => {
     ]);
   });
 
-  it("syncs active workspace across environments only while open", () => {
+  it("tracks open/closed state independently per thread while keeping workspaces cached", () => {
     const store = useEmbeddedIdeStore.getState();
-    store.syncActiveWorkspace(ENV_B, "/remote/repo");
-    expect(useEmbeddedIdeStore.getState().isOpen).toBe(false);
-    expect(useEmbeddedIdeStore.getState().workspaces).toHaveLength(0);
+    const threadA = ideThreadKey(ENV_A, "thread-a");
+    const threadB = ideThreadKey(ENV_B, "thread-b");
 
-    store.openWorkspace(ENV_A, "/local/repo");
-    store.syncActiveWorkspace(ENV_B, "/remote/repo");
-    expect(useEmbeddedIdeStore.getState().activeKey).toBe(ideWorkspaceKey(ENV_B, "/remote/repo"));
+    // Thread A opens VS Code.
+    store.activateThread(threadA, ENV_A, "/local/repo");
+    expect(useEmbeddedIdeStore.getState().isOpen).toBe(false);
+
+    store.toggleThreadWorkspace(threadA, ENV_A, "/local/repo");
+    expect(useEmbeddedIdeStore.getState().isOpen).toBe(true);
+    expect(useEmbeddedIdeStore.getState().activeKey).toBe(ideWorkspaceKey(ENV_A, "/local/repo"));
+
+    // Navigating to a custom path in Thread A updates Thread A's remembered folder.
+    store.openWorkspace(ENV_A, "/local/repo/packages/web");
+    expect(useEmbeddedIdeStore.getState().openThreads[threadA]).toBe("/local/repo/packages/web");
+
+    // Switching to Thread B hides VS Code (Thread B has it closed) without unmounting Thread A's workspace.
+    store.activateThread(threadB, ENV_B, "/remote/repo");
+    expect(useEmbeddedIdeStore.getState().isOpen).toBe(false);
     expect(useEmbeddedIdeStore.getState().workspaces).toHaveLength(2);
+
+    // Switching back to Thread A restores VS Code immediately at its remembered folder.
+    store.activateThread(threadA, ENV_A, "/local/repo");
+    expect(useEmbeddedIdeStore.getState().isOpen).toBe(true);
+    expect(useEmbeddedIdeStore.getState().activeKey).toBe(
+      ideWorkspaceKey(ENV_A, "/local/repo/packages/web"),
+    );
+
+    // Closing in Thread A only closes Thread A.
+    store.close();
+    expect(useEmbeddedIdeStore.getState().isOpen).toBe(false);
+    expect(useEmbeddedIdeStore.getState().openThreads[threadA]).toBeUndefined();
   });
 });

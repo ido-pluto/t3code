@@ -29,6 +29,7 @@ const DAY_MS = 24 * 3_600_000;
 const DEFAULT_IDE_WIDTH_PERCENT = 62;
 const MIN_IDE_WIDTH_PERCENT = 28;
 const MAX_IDE_WIDTH_PERCENT = 80;
+const MAX_PERSISTED_OPEN_THREADS = 200;
 
 export interface CachedIdeWorkspace {
   readonly key: string;
@@ -44,6 +45,10 @@ export interface IdeWorkspaceRetentionPolicy {
 
 export function ideWorkspaceKey(environmentId: EnvironmentId, folderPath: string): string {
   return `${environmentId}::${folderPath}`;
+}
+
+export function ideThreadKey(environmentId: EnvironmentId, threadId: string): string {
+  return `${environmentId}::${threadId}`;
 }
 
 export function clampIdeWidthPercent(percent: number): number {
@@ -83,10 +88,42 @@ function currentRetentionPolicy(): IdeWorkspaceRetentionPolicy {
   }
 }
 
+function withOpenThread(
+  openThreads: Readonly<Record<string, string>>,
+  threadKey: string,
+  folderPath: string,
+): Readonly<Record<string, string>> {
+  const entries = Object.entries(openThreads).filter(([key]) => key !== threadKey);
+  entries.push([threadKey, folderPath]);
+  const bounded =
+    entries.length > MAX_PERSISTED_OPEN_THREADS
+      ? entries.slice(entries.length - MAX_PERSISTED_OPEN_THREADS)
+      : entries;
+  return Object.fromEntries(bounded);
+}
+
+function withoutOpenThread(
+  openThreads: Readonly<Record<string, string>>,
+  threadKey: string | null,
+): Readonly<Record<string, string>> {
+  if (!threadKey || !(threadKey in openThreads)) return openThreads;
+  const next = { ...openThreads };
+  delete next[threadKey];
+  return next;
+}
+
+type WorkspaceMutationOptions = {
+  readonly policy?: Partial<IdeWorkspaceRetentionPolicy>;
+  readonly now?: number;
+};
+
 interface EmbeddedIdeStoreState {
   isOpen: boolean;
   ideWidthPercent: number;
   activeKey: string | null;
+  activeThreadKey: string | null;
+  /** Maps `threadKey -> folderPath` for threads where Embedded IDE is open (persisted per thread). */
+  openThreads: Readonly<Record<string, string>>;
   workspaces: ReadonlyArray<CachedIdeWorkspace>;
   includeIdeContext: boolean;
   bridgeConnected: boolean;
@@ -95,17 +132,19 @@ interface EmbeddedIdeStoreState {
   openWorkspace: (
     environmentId: EnvironmentId,
     folderPath: string,
-    options?: { readonly policy?: Partial<IdeWorkspaceRetentionPolicy>; readonly now?: number },
+    options?: WorkspaceMutationOptions,
   ) => void;
-  toggleWorkspace: (
+  toggleThreadWorkspace: (
+    threadKey: string,
     environmentId: EnvironmentId,
     folderPath: string,
-    options?: { readonly policy?: Partial<IdeWorkspaceRetentionPolicy>; readonly now?: number },
+    options?: WorkspaceMutationOptions,
   ) => void;
-  syncActiveWorkspace: (
+  activateThread: (
+    threadKey: string,
     environmentId: EnvironmentId,
-    folderPath: string,
-    options?: { readonly policy?: Partial<IdeWorkspaceRetentionPolicy>; readonly now?: number },
+    folderPath: string | null,
+    options?: WorkspaceMutationOptions,
   ) => void;
   close: () => void;
   setIdeWidthPercent: (percent: number) => void;
@@ -167,6 +206,8 @@ export const useEmbeddedIdeStore = create<EmbeddedIdeStoreState>()(
       isOpen: false,
       ideWidthPercent: DEFAULT_IDE_WIDTH_PERCENT,
       activeKey: null,
+      activeThreadKey: null,
+      openThreads: {},
       workspaces: [],
       includeIdeContext: true,
       bridgeConnected: false,
@@ -175,62 +216,97 @@ export const useEmbeddedIdeStore = create<EmbeddedIdeStoreState>()(
       openWorkspace: (environmentId, folderPath, options) => {
         const trimmed = folderPath.trim();
         if (trimmed.length === 0) return;
+        const state = get();
         const policy = options?.policy
           ? clampRetentionPolicy(options.policy)
           : currentRetentionPolicy();
         const now = options?.now ?? Date.now();
         const { key, next } = upsertRetainedWorkspace(
-          get().workspaces,
+          state.workspaces,
           environmentId,
           trimmed,
           policy,
           now,
         );
-        set({ isOpen: true, activeKey: key, workspaces: next });
+        const openThreads = state.activeThreadKey
+          ? withOpenThread(state.openThreads, state.activeThreadKey, trimmed)
+          : state.openThreads;
+        set({ isOpen: true, activeKey: key, workspaces: next, openThreads });
       },
-      toggleWorkspace: (environmentId, folderPath, options) => {
+      toggleThreadWorkspace: (threadKey, environmentId, folderPath, options) => {
         const trimmed = folderPath.trim();
         if (trimmed.length === 0) return;
         const state = get();
-        const key = ideWorkspaceKey(environmentId, trimmed);
-        if (state.isOpen && state.activeKey === key) {
-          set({ isOpen: false });
+        if (state.isOpen && state.activeThreadKey === threadKey) {
+          set({
+            isOpen: false,
+            openThreads: withoutOpenThread(state.openThreads, threadKey),
+          });
+          return;
+        }
+        const targetFolder = state.openThreads[threadKey]?.trim() || trimmed;
+        const policy = options?.policy
+          ? clampRetentionPolicy(options.policy)
+          : currentRetentionPolicy();
+        const now = options?.now ?? Date.now();
+        const { key, next } = upsertRetainedWorkspace(
+          state.workspaces,
+          environmentId,
+          targetFolder,
+          policy,
+          now,
+        );
+        set({
+          isOpen: true,
+          activeThreadKey: threadKey,
+          activeKey: key,
+          workspaces: next,
+          openThreads: withOpenThread(state.openThreads, threadKey, targetFolder),
+        });
+      },
+      activateThread: (threadKey, environmentId, folderPath, options) => {
+        const state = get();
+        const savedFolder = state.openThreads[threadKey]?.trim();
+        const targetFolder = savedFolder || folderPath?.trim() || "";
+        if (!savedFolder || targetFolder.length === 0) {
+          if (state.activeThreadKey !== threadKey || state.isOpen) {
+            set({ activeThreadKey: threadKey, isOpen: false });
+          }
+          return;
+        }
+        const expectedKey = ideWorkspaceKey(environmentId, targetFolder);
+        if (
+          state.activeThreadKey === threadKey &&
+          state.isOpen &&
+          state.activeKey === expectedKey
+        ) {
           return;
         }
         const policy = options?.policy
           ? clampRetentionPolicy(options.policy)
           : currentRetentionPolicy();
         const now = options?.now ?? Date.now();
-        const { next } = upsertRetainedWorkspace(
+        const { key, next } = upsertRetainedWorkspace(
           state.workspaces,
           environmentId,
-          trimmed,
+          targetFolder,
           policy,
           now,
         );
-        set({ isOpen: true, activeKey: key, workspaces: next });
+        set({
+          activeThreadKey: threadKey,
+          activeKey: key,
+          isOpen: true,
+          workspaces: next,
+        });
       },
-      syncActiveWorkspace: (environmentId, folderPath, options) => {
-        const trimmed = folderPath.trim();
-        if (trimmed.length === 0) return;
+      close: () => {
         const state = get();
-        if (!state.isOpen) return;
-        const key = ideWorkspaceKey(environmentId, trimmed);
-        if (state.activeKey === key) return;
-        const policy = options?.policy
-          ? clampRetentionPolicy(options.policy)
-          : currentRetentionPolicy();
-        const now = options?.now ?? Date.now();
-        const { next } = upsertRetainedWorkspace(
-          state.workspaces,
-          environmentId,
-          trimmed,
-          policy,
-          now,
-        );
-        set({ activeKey: key, workspaces: next });
+        set({
+          isOpen: false,
+          openThreads: withoutOpenThread(state.openThreads, state.activeThreadKey),
+        });
       },
-      close: () => set({ isOpen: false }),
       setIdeWidthPercent: (percent) => set({ ideWidthPercent: clampIdeWidthPercent(percent) }),
       resetIdeWidthPercent: () => set({ ideWidthPercent: DEFAULT_IDE_WIDTH_PERCENT }),
       evictWorkspace: (key) => {
@@ -257,6 +333,7 @@ export const useEmbeddedIdeStore = create<EmbeddedIdeStoreState>()(
       partialize: (state) => ({
         ideWidthPercent: state.ideWidthPercent,
         includeIdeContext: state.includeIdeContext,
+        openThreads: state.openThreads,
       }),
     },
   ),
