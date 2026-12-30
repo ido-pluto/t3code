@@ -351,5 +351,38 @@ describe("smartCodePaste", () => {
         }),
       ).toBe("\n```typescript\nconst x = 1;\nconst y = 2;\n```");
     });
+
+    it("dedents code copied from inside a nested block while preserving relative indentation", () => {
+      // Full-line selection with 8-space base indent
+      expect(
+        wrapCodeAsMarkdownFence(
+          "        if (ok) {\n          return value;\n        }",
+          "typescript",
+        ),
+      ).toBe("```typescript\nif (ok) {\n  return value;\n}\n```");
+
+      // Partial first-line selection (line 1 starts at column 0, body & closing brace indented)
+      expect(
+        wrapCodeAsMarkdownFence("if (ok) {\n          return value;\n        }", "typescript"),
+      ).toBe("```typescript\nif (ok) {\n  return value;\n}\n```");
+
+      // Partial first-line selection of consecutive statements
+      expect(
+        wrapCodeAsMarkdownFence(
+          "const a = 1;\n      const b = 2;\n      return a + b;",
+          "typescript",
+        ),
+      ).toBe("```typescript\nconst a = 1;\nconst b = 2;\nreturn a + b;\n```");
+
+      // Must NOT dedent normal Python block body when first line opens a block with no closing token
+      expect(
+        wrapCodeAsMarkdownFence("def greet(name: str) -> str:\n    return f'hi {name}'", "python"),
+      ).toBe("```python\ndef greet(name: str) -> str:\n    return f'hi {name}'\n```");
+
+      // Must NOT alter leading space context markers in unified diffs
+      expect(
+        wrapCodeAsMarkdownFence("  const keep = 1;\n -const old = 2;\n +const next = 3;", "diff"),
+      ).toBe("```diff\n  const keep = 1;\n -const old = 2;\n +const next = 3;\n```");
+    });
   });
 });

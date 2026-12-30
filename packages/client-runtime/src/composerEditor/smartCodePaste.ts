@@ -470,6 +470,72 @@ export function detectPastedCodeLanguage(
   return detectLanguageFromSnippet(snippet, allowSingleLine);
 }
 
+function leadingIndentOf(line: string): string {
+  return /^[ \t]*/.exec(line)?.[0] ?? "";
+}
+
+function commonIndentPrefix(indents: ReadonlyArray<string>): string {
+  const first = indents[0];
+  if (!first) return "";
+  let prefixLen = first.length;
+  for (let i = 1; i < indents.length && prefixLen > 0; i += 1) {
+    const current = indents[i] ?? "";
+    const limit = Math.min(prefixLen, current.length);
+    let matched = 0;
+    while (matched < limit && first.charCodeAt(matched) === current.charCodeAt(matched)) {
+      matched += 1;
+    }
+    prefixLen = matched;
+  }
+  return first.slice(0, prefixLen);
+}
+
+/**
+ * Strips shared leading indentation when code is copied from inside a nested block, including
+ * partial first-line selections (e.g. starting at `if (` with subsequent lines deeply indented),
+ * while preserving relative indentation and never altering unified `diff` context markers.
+ */
+export function dedentCodeSnippet(body: string, language: string): string {
+  if (language === "diff") return body;
+  const lines = body.split("\n");
+  const nonEmpty = lines.filter((line) => line.trim().length > 0);
+  if (nonEmpty.length === 0) return body;
+
+  const allPrefix = commonIndentPrefix(nonEmpty.map(leadingIndentOf));
+  if (allPrefix.length > 0) {
+    return lines
+      .map((line) => (line.trim().length === 0 ? "" : line.slice(allPrefix.length)))
+      .join("\n");
+  }
+
+  const firstLine = lines[0] ?? "";
+  if (nonEmpty.length < 2 || leadingIndentOf(firstLine).length > 0) {
+    return body;
+  }
+
+  const restNonEmpty = lines.slice(1).filter((line) => line.trim().length > 0);
+  const restPrefix = commonIndentPrefix(restNonEmpty.map(leadingIndentOf));
+  if (restPrefix.length === 0) return body;
+
+  const firstTrimmed = firstLine.trim();
+  const firstOpensBlock = /(?:[{(:[]|=>|\bthen|\bdo)\s*$/u.test(firstTrimmed);
+  const hasClosingLineAtRestIndent = restNonEmpty.some(
+    (line) =>
+      leadingIndentOf(line) === restPrefix &&
+      /^[}\])]|^(?:else|catch|finally|end)\b/u.test(line.trim()),
+  );
+  if (firstOpensBlock && !hasClosingLineAtRestIndent) {
+    return body;
+  }
+
+  return [
+    firstLine,
+    ...lines
+      .slice(1)
+      .map((line) => (line.trim().length === 0 ? "" : line.slice(restPrefix.length))),
+  ].join("\n");
+}
+
 /**
  * Wraps detected code in a Markdown fenced code block with a fence longer than any
  * backtick run inside the snippet so nested fences never split the block.
@@ -484,7 +550,7 @@ export function wrapCodeAsMarkdownFence(
 ): string {
   const normalized = normalizeLineEndings(text);
   const hasTrailingNewline = normalized.endsWith("\n");
-  const body = stripOuterBlankLines(normalized);
+  const body = dedentCodeSnippet(stripOuterBlankLines(normalized), language);
   const longestRun = [...(body.match(/`{3,}/g) ?? [])].reduce(
     (max, run) => Math.max(max, run.length),
     0,
