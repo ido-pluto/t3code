@@ -195,7 +195,8 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "x-frame-options",
 ]);
 
-const ALLOWED_FRAME_ANCESTORS = "'self' app: http://127.0.0.1:* http://localhost:*";
+const ALLOWED_FRAME_ANCESTORS =
+  "'self' t3code: t3code-dev: app: http://127.0.0.1:* http://localhost:*";
 
 const relaxFrameAncestors = (csp: string): string => {
   if (/frame-ancestors\s+[^;]+/iu.test(csp)) {
@@ -317,6 +318,16 @@ const timingSafeTokenEquals = (provided: string, expected: string): boolean => {
   return diff === 0;
 };
 
+const isLoopbackHostname = (hostname: string): boolean => {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === "127.0.0.1" ||
+    normalized === "localhost" ||
+    normalized === "::1" ||
+    normalized === "[::1]"
+  );
+};
+
 const isSecureProxyRequest = (request: HttpServerRequest.HttpServerRequest, url: URL): boolean => {
   const forwardedProto = request.headers["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase();
   if (forwardedProto === "https") return true;
@@ -349,8 +360,11 @@ const authenticateProxyRequest = Effect.fn("EmbeddedIdeRoutes.authenticateProxyR
   const session = yield* authenticateMediaRequest(AuthTerminalOperateScope);
   yield* authenticateMediaRequest(AuthFilesystemWriteScope);
   const secret = yield* mintProxyGrant(session.sessionId);
-  const isSecure = isSecureProxyRequest(request, url);
-  const cookieAttrs = isSecure
+  // Electron frames `http://127.0.0.1` inside `t3code://app`, which Chromium treats as cross-site
+  // (requiring `SameSite=None; Secure; Partitioned`), while loopback is a trustworthy Secure origin.
+  const supportsSecurePartitionedCookie =
+    isSecureProxyRequest(request, url) || isLoopbackHostname(url.hostname);
+  const cookieAttrs = supportsSecurePartitionedCookie
     ? `${cookieName}=${secret}; Path=${EMBEDDED_IDE_PROXY_PREFIX}; HttpOnly; SameSite=None; Secure; Partitioned`
     : `${cookieName}=${secret}; Path=${EMBEDDED_IDE_PROXY_PREFIX}; HttpOnly; SameSite=Lax`;
   return { sessionId: session.sessionId, grantToken: secret, setCookie: cookieAttrs };

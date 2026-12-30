@@ -229,10 +229,27 @@ const make = Effect.gen(function* () {
       }
       if (repoExtDir !== null) {
         const bridgeTarget = path.join(serverExtRoot, "t3code.t3code-ide-bridge-0.1.0");
-        const exists = yield* fs.exists(bridgeTarget).pipe(Effect.orElseSucceed(() => false));
-        if (!exists) {
-          yield* fs.symlink(repoExtDir, bridgeTarget).pipe(Effect.ignore);
-          extensionsChanged = true;
+        const insideAsar = repoExtDir.includes(".asar");
+        if (insideAsar) {
+          // External VS Code Server Node cannot read symlinks pointing inside Electron's app.asar.
+          const isSymlink = yield* fs.readLink(bridgeTarget).pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+          const hasExtractedEntry = yield* fs
+            .exists(path.join(bridgeTarget, "dist", "extension.cjs"))
+            .pipe(Effect.orElseSucceed(() => false));
+          if (isSymlink || !hasExtractedEntry) {
+            yield* fs.remove(bridgeTarget, { recursive: true, force: true }).pipe(Effect.ignore);
+            yield* fs.copy(repoExtDir, bridgeTarget).pipe(Effect.ignore);
+            extensionsChanged = true;
+          }
+        } else {
+          const exists = yield* fs.exists(bridgeTarget).pipe(Effect.orElseSucceed(() => false));
+          if (!exists) {
+            yield* fs.symlink(repoExtDir, bridgeTarget).pipe(Effect.ignore);
+            extensionsChanged = true;
+          }
         }
       }
 
