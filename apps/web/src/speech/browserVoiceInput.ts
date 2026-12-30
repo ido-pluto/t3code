@@ -156,7 +156,7 @@ export function createBrowserVoiceInputPlatform(input: {
         canSend: input.hasAudioConsent,
         options: recordingOptions,
         audioEncoding: status.supportsStreamPcm16 ? "pcm16" : "float32",
-        partialText: input.getPartialText?.() ?? true,
+        partialText: (input.getPartialText?.() ?? true) && streamingEnabled,
         signal: options.signal,
         onText: input.onText,
         onError: (error) => input.onError(messageFromError(error)),

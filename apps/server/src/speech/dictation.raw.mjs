@@ -9,12 +9,23 @@ let stream;
 let audio;
 let options;
 let nativeStreaming;
+let liveWindowedPreview;
 let lowLatency;
 let useVad;
 let scored;
 let revision;
 let texts;
 let heardAudio;
+let lastPreviewSamples;
+let lastPreviewAt;
+let lastPreviewMs;
+let lastTentative;
+const PREVIEW_MIN_SAMPLES = 9_600; // 0.6 s of speech before first tentative preview
+const PREVIEW_MIN_DELTA_SAMPLES = 4_800; // 0.3 s of new speech before re-decoding
+const PREVIEW_MAX_SAMPLES = 16_000 * 30; // Cap live preview window to 30 s
+const PREVIEW_MIN_INTERVAL_MS = 850;
+const PREVIEW_MAX_INTERVAL_MS = 3_500;
+const PREVIEW_SLOW_CUTOFF_MS = 2_500;
 const warnVad = () =>
   console.warn(
     "Silero silence filtering unavailable; preserving raw recording and using bounded ASR chunks.",
@@ -55,9 +66,20 @@ const begin = async (message, live) => {
   resetAsr();
   options = message.options;
   nativeStreaming = live && model.capabilities.supportsStreaming;
+  const accelerated =
+    model.device?.deviceType === "gpu" ||
+    model.device?.deviceType === "igpu" ||
+    (typeof model.backend === "string" &&
+      model.backend.length > 0 &&
+      !/^cpu$/i.test(model.backend));
+  liveWindowedPreview = live && !nativeStreaming && Boolean(message.livePreview) && accelerated;
   texts = [];
   scored = revision = 0;
   heardAudio = false;
+  lastPreviewSamples = 0;
+  lastPreviewAt = 0;
+  lastPreviewMs = 0;
+  lastTentative = "";
   useVad =
     Boolean(message.vadPath) &&
     (message.filterSilence || (!nativeStreaming && !model.supports("long_form")));
@@ -97,6 +119,7 @@ const transcribe = async (pcm) => {
 };
 const decode = async (final) => {
   let preview = null;
+  let committedUpdated = false;
   for (const pcm of audio.take(final)) {
     if (!pcm.length) continue;
     heardAudio = true;
@@ -108,7 +131,62 @@ const decode = async (final) => {
       }
     } else {
       await transcribe(pcm);
+      committedUpdated = true;
+      lastPreviewSamples = 0;
+      lastTentative = "";
       preview = { committed: texts.join(" ").trim(), tentative: "" };
+    }
+  }
+  if (!final && liveWindowedPreview && !committedUpdated) {
+    const windowPcm = audio.preview();
+    const now = performance.now();
+    const interval = Math.max(
+      PREVIEW_MIN_INTERVAL_MS,
+      Math.min(PREVIEW_MAX_INTERVAL_MS, Math.round(lastPreviewMs * 2.5)),
+    );
+    if (
+      windowPcm.length >= PREVIEW_MIN_SAMPLES &&
+      windowPcm.length - lastPreviewSamples >= PREVIEW_MIN_DELTA_SAMPLES &&
+      now - lastPreviewAt >= interval
+    ) {
+      const slice =
+        windowPcm.length > PREVIEW_MAX_SAMPLES
+          ? windowPcm.subarray(windowPcm.length - PREVIEW_MAX_SAMPLES)
+          : windowPcm;
+      const startedAt = performance.now();
+      try {
+        offlineSession ??= model.createSession(threads);
+        const result = await offlineSession.run(slice, options);
+        const elapsed = performance.now() - startedAt;
+        lastPreviewAt = performance.now();
+        lastPreviewMs = elapsed;
+        lastPreviewSamples = windowPcm.length;
+        if (elapsed > PREVIEW_SLOW_CUTOFF_MS) {
+          // Disable live preview for the rest of this recording so slow hardware never stalls Stop.
+          liveWindowedPreview = false;
+        }
+        const rawTentative = String(result?.text ?? "")
+          .trim()
+          .replace(/\.\.\.+$/u, "")
+          .trim();
+        // Monotonic fallback: keep already-shown words locked so text never jumps or disappears while speaking.
+        const prevWords = lastTentative ? lastTentative.split(/\s+/u) : [];
+        const nextWords = rawTentative ? rawTentative.split(/\s+/u) : [];
+        if (nextWords.length > prevWords.length) {
+          const merged = [...prevWords, ...nextWords.slice(prevWords.length)].join(" ");
+          if (merged !== lastTentative) {
+            lastTentative = merged;
+            const committed = texts.join(" ").trim();
+            const tentative = committed.length > 0 && merged.length > 0 ? ` ${merged}` : merged;
+            preview = { committed, tentative };
+          }
+        }
+      } catch {
+        // Preview is best-effort: reset the offline session so the final pass starts clean.
+        offlineSession?.dispose();
+        offlineSession = undefined;
+        liveWindowedPreview = false;
+      }
     }
   }
   return preview;

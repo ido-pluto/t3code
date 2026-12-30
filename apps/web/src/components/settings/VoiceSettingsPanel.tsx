@@ -917,12 +917,14 @@ function SpeechEngineRows({
         description={
           supported.supportsStreaming
             ? gt`Transcribe while recording. Either way, the draft updates after you stop. Turn off to transcribe after stopping, which may help when transcription falls behind.`
-            : gt`This model doesn’t support native streaming.`
+            : supported.supportsBufferedStreaming
+              ? gt`Show a live gray preview while recording and refine the full transcript after you stop. Turn off to transcribe only after stopping.`
+              : gt`This model doesn’t support live streaming.`
         }
         control={
           <Switch
             aria-label={gt`Streaming transcription`}
-            disabled={!supported.supportsStreaming}
+            disabled={!supported.supportsStreaming && !supported.supportsBufferedStreaming}
             checked={settings.speechStreaming}
             onCheckedChange={(checked) => void updateClientSettings({ speechStreaming: checked })}
           />

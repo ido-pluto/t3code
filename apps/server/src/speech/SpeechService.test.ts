@@ -55,6 +55,10 @@ const makeHarness = (initialModelId = PRIMARY_MODEL_ID) => {
   const download = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["download"]>(() =>
     Effect.succeed("test.gguf"),
   );
+  const customModels = new Map<string, SpeechModelStore.CustomSpeechModel>();
+  const inspectLocalGguf = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["inspectLocalGguf"]>(
+    () => Effect.undefined,
+  );
   const store = Layer.succeed(
     SpeechModelStore.SpeechModelStore,
     SpeechModelStore.SpeechModelStore.of({
@@ -68,6 +72,18 @@ const makeHarness = (initialModelId = PRIMARY_MODEL_ID) => {
         Effect.sync(() => {
           readyModels.delete(model.id);
         }),
+      listCustom: Effect.sync(() => [...customModels.values()]),
+      registerCustom: (entry) =>
+        Effect.sync(() => {
+          customModels.set(entry.id, entry);
+          return entry;
+        }),
+      removeCustom: (modelId) =>
+        Effect.sync(() => {
+          customModels.delete(modelId);
+        }),
+      customPath: (modelId) => Effect.sync(() => customModels.get(modelId)?.path),
+      inspectLocalGguf,
     }),
   );
   // The cleanup tagger downloads a model; these tests cover the word-list fallback.
@@ -89,7 +105,7 @@ const makeHarness = (initialModelId = PRIMARY_MODEL_ID) => {
     Layer.provideMerge(ServerSettings.layerTest({ speechModelId: initialModelId })),
     Layer.provide(NodeServices.layer),
   );
-  return { native, loadNative, download, readyModels, layer };
+  return { native, loadNative, download, readyModels, customModels, inspectLocalGguf, layer };
 };
 
 const pcm = () => new Uint8Array(new Float32Array([0.25]).buffer);
@@ -135,6 +151,7 @@ it.effect(
           { timestamps: "none", language: "fr", task: "translate", targetLanguage: "en" },
           false,
           "test.gguf",
+          true,
         );
         expect(yield* stream.finish).toBe("hello");
       }).pipe(Effect.scoped);
@@ -154,6 +171,47 @@ it.effect("reports a linked path that holds no catalog model", () => {
   }).pipe(Effect.provide(layer));
 });
 
+it.effect("links, selects, transcribes, and removes a custom local GGUF speech model", () => {
+  const { native, inspectLocalGguf, layer } = makeHarness();
+  native.languages = ["en", "he"];
+  native.supportsStreaming = false;
+  native.supportsTranslation = true;
+  inspectLocalGguf.mockImplementation(() =>
+    Effect.succeed({
+      path: "/models/ivrit-whisper-large-v3-turbo-Q8_0.gguf",
+      size: 886_381_536,
+      metadata: {
+        version: 3,
+        architecture: "whisper",
+        name: "ivrit.ai Whisper Large v3 Turbo",
+        sizeLabel: "809M",
+      },
+    }),
+  );
+  return Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const afterLink = yield* speech.linkModels("/models/ivrit-whisper-large-v3-turbo-Q8_0.gguf");
+    const custom = afterLink.models.find((entry) => entry.id.startsWith("local/"));
+    expect(custom).toMatchObject({
+      name: "ivrit.ai Whisper Large v3 Turbo",
+      state: "installed",
+      linkedFrom: "/models/ivrit-whisper-large-v3-turbo-Q8_0.gguf",
+      languages: ["en", "he"],
+      supportsLanguageDetection: true,
+    });
+    const afterSelect = yield* speech.selectModel(custom!.id);
+    expect(afterSelect.models.find((entry) => entry.id === custom!.id)?.active).toBe(true);
+    expect(
+      yield* speech.transcribe(pcm(), {
+        ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+        speechLanguage: "he",
+      }),
+    ).toBe("hello");
+    const afterRemove = yield* speech.removeModel(custom!.id);
+    expect(afterRemove.models.some((entry) => entry.id === custom!.id)).toBe(false);
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect("sends the chosen language in the spelling the loaded model advertises", () => {
   const { native, loadNative, layer } = makeHarness(MULTILINGUAL_STREAMING_MODEL_ID);
   return Effect.gen(function* () {
@@ -169,6 +227,7 @@ it.effect("sends the chosen language in the spelling the loaded model advertises
         { timestamps: "none", language: "fr-FR" },
         true,
         "test.gguf",
+        false,
       );
       expect(yield* stream.finish).toBe("hello");
     }).pipe(Effect.scoped);
@@ -185,6 +244,7 @@ it.effect("sends the chosen language in the spelling the loaded model advertises
       { timestamps: "none", language: "fr-FR" },
       true,
       "test.gguf",
+      true,
     );
     expect(
       yield* speech.transcribe(pcm(), {
@@ -421,7 +481,7 @@ it.effect("transcribes with an installed model while another model downloads", (
       FALLBACK_MODEL_ID,
       SILERO_VAD.id,
     ]);
-    expect(native.begin).toHaveBeenLastCalledWith(expect.anything(), true, "test.gguf");
+    expect(native.begin).toHaveBeenLastCalledWith(expect.anything(), true, "test.gguf", false);
 
     yield* Deferred.succeed(finish, undefined);
     expect(yield* Fiber.join(pendingDownload)).toMatchObject({
@@ -843,6 +903,7 @@ it.effect("recovers Auto stream finalization on a fresh CPU worker with retained
         { timestamps: "none", language: "fr" },
         true,
         "test.gguf",
+        false,
       );
       expect(gpu.dispose).toHaveBeenCalledOnce();
       expect(cpu.dispose).not.toHaveBeenCalled();

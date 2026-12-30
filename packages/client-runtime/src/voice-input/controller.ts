@@ -142,6 +142,17 @@ export type VoiceInputControllerDependencies = {
   readonly onPostProcessingError?: (error: unknown) => void;
   /** An editor with uncommitted input can defer the final draft read until that input settles. */
   readonly waitForDraft?: (signal: AbortSignal) => Promise<void> | undefined;
+  /**
+   * Reconciles live-streamed text already inserted into the editor (which the user may have
+   * edited or deleted while speaking) against the final transcript before committing.
+   */
+  readonly reconcileLiveDraft?:
+    | ((finalTranscript: string) => {
+        readonly transcript: string;
+        readonly draft: VoiceDraftSnapshot;
+        readonly allowEmpty?: boolean;
+      } | null)
+    | undefined;
   readonly readDraft: () => VoiceDraftSnapshot | null;
   readonly commitDraft: (
     text: string,
@@ -778,10 +789,26 @@ export class VoiceInputController {
         await pendingInput;
         if (!this.isCurrent(operationToken)) return;
       }
+      const reconciledLive = this.dependencies.reconcileLiveDraft?.(transcript) ?? null;
+      if (
+        reconciledLive &&
+        reconciledLive.allowEmpty &&
+        reconciledLive.transcript.trim().length === 0
+      ) {
+        this.dependencies.commitDraft(reconciledLive.draft.text, reconciledLive.draft.selection);
+        this.dependencies.onDraftCommitted?.();
+        this.setState(IDLE_STATE);
+        return;
+      }
+      const effectiveCaptured = reconciledLive ? reconciledLive.draft : capturedDraft;
+      const effectiveCurrent = reconciledLive
+        ? reconciledLive.draft
+        : this.dependencies.readDraft();
+      const effectiveTranscript = reconciledLive ? reconciledLive.transcript : transcript;
       const result = resolveTranscriptCommit(
-        capturedDraft,
-        this.dependencies.readDraft(),
-        transcript,
+        effectiveCaptured,
+        effectiveCurrent,
+        effectiveTranscript,
         transcription.locale,
       );
       if (result.kind === "stale") {
@@ -799,7 +826,7 @@ export class VoiceInputController {
 
       const { locale } = transcription;
       this.dependencies.commitDraft(result.text, result.selection, (draft, edit) =>
-        resolveTranscriptCommit(capturedDraft, draft, transcript, locale, edit),
+        resolveTranscriptCommit(effectiveCaptured, draft, effectiveTranscript, locale, edit),
       );
       this.dependencies.onDraftCommitted?.();
       this.setState(IDLE_STATE);

@@ -20,6 +20,11 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../config.ts";
 import { UNTRUSTED_CERTIFICATE_CODES } from "../httpClientErrors.ts";
 import { expandHomePath } from "../os-jank.ts";
+import {
+  GGUF_HEADER_PROBE_BYTES,
+  parseGgufHeader,
+  type GgufHeaderMetadata,
+} from "./ggufMetadata.ts";
 import type { SpeechModel } from "./model.ts";
 
 /** `filename` is the path inside the Hugging Face repository; `url` replaces that source. */
@@ -29,6 +34,29 @@ export type ModelFile = Pick<
 > & {
   readonly url?: string;
 };
+
+export const CustomSpeechModelSchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  description: Schema.String,
+  path: Schema.String,
+  size: Schema.Finite,
+  languages: Schema.Array(Schema.String),
+  supportsStreaming: Schema.Boolean,
+  supportsLanguageDetection: Schema.Boolean,
+  supportsTranslation: Schema.Boolean,
+});
+export type CustomSpeechModel = typeof CustomSpeechModelSchema.Type;
+
+export interface LocalGgufCandidate {
+  readonly path: string;
+  readonly size: number;
+  readonly metadata: GgufHeaderMetadata;
+}
+
+const CustomSpeechModelListJson = Schema.fromJsonString(Schema.Array(CustomSpeechModelSchema));
+const decodeCustomSpeechModels = Schema.decodeUnknownOption(CustomSpeechModelListJson);
+const encodeCustomSpeechModels = Schema.encodeSync(CustomSpeechModelListJson);
 
 class SpeechModelDownloadError extends Schema.TaggedError<SpeechModelDownloadError>()(
   "SpeechModelDownloadError",
@@ -142,6 +170,18 @@ export class SpeechModelStore extends Context.Service<
     readonly linkedFrom: (model: ModelFile) => Effect.Effect<string | undefined>;
     /** Removes T3 Code's file or link; a linked file itself is left in place. */
     readonly remove: (model: ModelFile) => Effect.Effect<void, PlatformError.PlatformError>;
+    /** Custom local GGUF speech models registered by the user (verified on disk). */
+    readonly listCustom: Effect.Effect<ReadonlyArray<CustomSpeechModel>>;
+    /** Registers or updates a custom local GGUF speech model entry without copying the file. */
+    readonly registerCustom: (
+      model: CustomSpeechModel,
+    ) => Effect.Effect<CustomSpeechModel, PlatformError.PlatformError>;
+    /** Unregisters a custom local GGUF speech model without deleting the user's file. */
+    readonly removeCustom: (modelId: string) => Effect.Effect<void, PlatformError.PlatformError>;
+    /** Returns the path of a registered custom model if its backing file still exists. */
+    readonly customPath: (modelId: string) => Effect.Effect<string | undefined>;
+    /** Inspects a single local `.gguf` file path and parses its leading GGUF header bytes. */
+    readonly inspectLocalGguf: (source: string) => Effect.Effect<LocalGgufCandidate | undefined>;
   }
 >()("t3/speech/SpeechModelStore") {}
 
@@ -161,6 +201,7 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const config = yield* ServerConfig.ServerConfig;
   const directory = path.join(config.stateDir, "speech", "models");
+  const customManifestPath = path.join(directory, "custom-models.json");
   // The server already owns this state directory; no download can be active before the store opens.
   for (const name of yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []))) {
     if (PARTIAL_FILENAME.test(name)) {
@@ -316,20 +357,126 @@ const make = Effect.gen(function* () {
 
   const realPath = (file: string) => fs.realPath(file).pipe(Effect.orElseSucceed(() => undefined));
 
+  const resolveUserPath = Effect.fn("SpeechModelStore.resolveUserPath")(function* (source: string) {
+    const resolve = (input: string) =>
+      expandHomePath(input).pipe(
+        Effect.map((expanded) => path.resolve(expanded)),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+      );
+    const literal = yield* resolve(source);
+    // A pasted path often carries stray edge whitespace; a name that really has it wins.
+    return (yield* statFile(literal)) || source.trim() === source
+      ? literal
+      : yield* resolve(source.trim());
+  });
+
+  const readCustomManifest = Effect.fn("SpeechModelStore.readCustomManifest")(function* () {
+    const raw = yield* fs
+      .readFileString(customManifestPath)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (raw === undefined) return [] as ReadonlyArray<CustomSpeechModel>;
+    const decoded = decodeCustomSpeechModels(raw);
+    return Option.isSome(decoded) ? decoded.value : ([] as ReadonlyArray<CustomSpeechModel>);
+  });
+
+  const writeCustomManifest = Effect.fn("SpeechModelStore.writeCustomManifest")(function* (
+    entries: ReadonlyArray<CustomSpeechModel>,
+  ) {
+    yield* fs.makeDirectory(directory, { recursive: true });
+    const staged = `${customManifestPath}.${yield* random.uuidV4()}.part`;
+    yield* fs.writeFileString(staged, encodeCustomSpeechModels(entries), {
+      mode: 0o600,
+    });
+    yield* fs
+      .rename(staged, customManifestPath)
+      .pipe(Effect.onError(() => fs.remove(staged, { force: true }).pipe(Effect.ignore)));
+  });
+
+  const customFileReady = Effect.fn("SpeechModelStore.customFileReady")(function* (
+    entry: CustomSpeechModel,
+  ) {
+    const info = yield* statFile(entry.path);
+    return info?.type === "File" && Number(info.size) > 0;
+  });
+
+  const listCustom: SpeechModelStore["Service"]["listCustom"] = Effect.gen(function* () {
+    const entries = yield* readCustomManifest();
+    if (entries.length === 0) return [] as ReadonlyArray<CustomSpeechModel>;
+    const checked = yield* Effect.forEach(
+      entries,
+      (entry) => customFileReady(entry).pipe(Effect.map((ready) => (ready ? entry : null))),
+      { concurrency: "unbounded" },
+    );
+    return checked.filter((entry): entry is CustomSpeechModel => entry !== null);
+  });
+
+  const registerCustom: SpeechModelStore["Service"]["registerCustom"] = Effect.fn(
+    "SpeechModelStore.registerCustom",
+  )(function* (entry) {
+    const entries = yield* readCustomManifest();
+    const entryReal = (yield* realPath(entry.path)) ?? entry.path;
+    const filtered: CustomSpeechModel[] = [];
+    for (const existing of entries) {
+      if (existing.id === entry.id) continue;
+      const existingReal = (yield* realPath(existing.path)) ?? existing.path;
+      if (existingReal === entryReal) continue;
+      filtered.push(existing);
+    }
+    const next = [...filtered, entry];
+    yield* writeCustomManifest(next);
+    return entry;
+  });
+
+  const removeCustom: SpeechModelStore["Service"]["removeCustom"] = Effect.fn(
+    "SpeechModelStore.removeCustom",
+  )(function* (modelId) {
+    const entries = yield* readCustomManifest();
+    const next = entries.filter((entry) => entry.id !== modelId);
+    if (next.length !== entries.length) {
+      yield* writeCustomManifest(next);
+    }
+  });
+
+  const customPath: SpeechModelStore["Service"]["customPath"] = Effect.fn(
+    "SpeechModelStore.customPath",
+  )(function* (modelId) {
+    const entries = yield* readCustomManifest();
+    const entry = entries.find((candidate) => candidate.id === modelId);
+    if (!entry) return undefined;
+    return (yield* customFileReady(entry)) ? entry.path : undefined;
+  });
+
+  const inspectLocalGguf: SpeechModelStore["Service"]["inspectLocalGguf"] = Effect.fn(
+    "SpeechModelStore.inspectLocalGguf",
+  )(function* (source) {
+    const resolved = yield* resolveUserPath(source);
+    if (!resolved.toLowerCase().endsWith(".gguf")) return undefined;
+    const info = yield* statFile(resolved);
+    if (info?.type !== "File") return undefined;
+    const probeSize = Math.min(GGUF_HEADER_PROBE_BYTES, Number(info.size));
+    if (probeSize < 24) return undefined;
+    const headerBytes = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* fs.open(resolved, { flag: "r" });
+        const buf = new Uint8Array(probeSize);
+        const bytesRead = yield* handle.read(buf);
+        return buf.subarray(0, Number(bytesRead));
+      }),
+    ).pipe(Effect.orElseSucceed(() => undefined));
+    if (!headerBytes) return undefined;
+    const metadata = parseGgufHeader(headerBytes);
+    if (!metadata) return undefined;
+    return {
+      path: (yield* realPath(resolved)) ?? resolved,
+      size: Number(info.size),
+      metadata,
+    };
+  });
+
   const link: SpeechModelStore["Service"]["link"] = Effect.fn("SpeechModelStore.link")(
     function* (models, source) {
-      const resolve = (input: string) =>
-        expandHomePath(input).pipe(
-          Effect.map((expanded) => path.resolve(expanded)),
-          Effect.provideService(Path.Path, path),
-          Effect.provideService(HostProcess.HomeDirectory, home),
-        );
-      const literal = yield* resolve(source);
-      // A pasted path often carries stray edge whitespace; a name that really has it wins.
-      const root =
-        (yield* statFile(literal)) || source.trim() === source
-          ? literal
-          : yield* resolve(source.trim());
+      const root = yield* resolveUserPath(source);
       yield* fs.makeDirectory(directory, { recursive: true });
       // By file, since several files can come from one repository.
       const linked = new Set<ModelFile>();
@@ -466,6 +613,11 @@ const make = Effect.gen(function* () {
       yield* fs.remove(`${file}.source`, { force: true });
       yield* fs.remove(`${file}.part`, { force: true });
     }),
+    listCustom,
+    registerCustom,
+    removeCustom,
+    customPath,
+    inspectLocalGguf,
   });
 });
 

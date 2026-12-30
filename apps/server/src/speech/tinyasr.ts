@@ -1,0 +1,898 @@
+import * as NodeZlib from "node:zlib";
+import type { SpeechStreamText } from "@t3tools/contracts/speech";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+
+import * as ServerConfig from "../config.ts";
+
+const TINYASR_WASM_URL =
+  "https://raw.githubusercontent.com/dkaraush/tinyasr/main/web/tinyasr-relaxed.wasm";
+const TINYASR_WASM_FALLBACK_URL =
+  "https://raw.githubusercontent.com/dkaraush/tinyasr/main/web/tinyasr.wasm";
+const TINYASR_HF_BASE = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models";
+
+const SILERO_VAD_FILE = "silero_vad.onnx.gz";
+const TINYLID_FILE = "tinylid.bin.gz";
+const WASM_FILE = "tinyasr-relaxed.wasm";
+
+export interface TinyAsrTarget {
+  readonly file: string;
+  readonly lang: string;
+}
+
+const LANGUAGE_TO_TARGET: Readonly<Record<string, TinyAsrTarget>> = {
+  en: { file: "en-ru-uk.tzf.gz", lang: "en" },
+  ru: { file: "en-ru-uk.tzf.gz", lang: "ru" },
+  uk: { file: "en-ru-uk.tzf.gz", lang: "uk" },
+  es: { file: "en-es-it-pt.tzf.gz", lang: "es" },
+  it: { file: "en-es-it-pt.tzf.gz", lang: "it" },
+  pt: { file: "en-es-it-pt.tzf.gz", lang: "pt" },
+  fr: { file: "fr-de.tzf.gz", lang: "fr" },
+  de: { file: "fr-de.tzf.gz", lang: "de" },
+  he: { file: "he.tzf.gz", lang: "he" },
+  iw: { file: "he.tzf.gz", lang: "he" },
+  ar: { file: "ar.tzf.gz", lang: "ar" },
+  fa: { file: "fa.tzf.gz", lang: "fa" },
+  id: { file: "id-ms.tzf.gz", lang: "id" },
+  ms: { file: "id-ms.tzf.gz", lang: "ms" },
+  tr: { file: "tr-az.tzf.gz", lang: "tr" },
+  az: { file: "tr-az.tzf.gz", lang: "az" },
+  hi: { file: "hi-mr-ur.tzf.gz", lang: "hi" },
+  mr: { file: "hi-mr-ur.tzf.gz", lang: "mr" },
+  ur: { file: "hi-mr-ur.tzf.gz", lang: "ur" },
+  pl: { file: "pl-cs-sk.tzf.gz", lang: "pl" },
+  cs: { file: "pl-cs-sk.tzf.gz", lang: "cs" },
+  sk: { file: "pl-cs-sk.tzf.gz", lang: "sk" },
+  bg: { file: "bg-sr-hr-bs-sl-mk.tzf.gz", lang: "bg" },
+  sr: { file: "bg-sr-hr-bs-sl-mk.tzf.gz", lang: "sr" },
+  hr: { file: "bg-sr-hr-bs-sl-mk.tzf.gz", lang: "hr" },
+  bs: { file: "bg-sr-hr-bs-sl-mk.tzf.gz", lang: "bs" },
+  sl: { file: "bg-sr-hr-bs-sl-mk.tzf.gz", lang: "sl" },
+  mk: { file: "bg-sr-hr-bs-sl-mk.tzf.gz", lang: "mk" },
+  ko: { file: "ko.tzf.gz", lang: "ko" },
+  vi: { file: "vi.tzf.gz", lang: "vi" },
+  nl: { file: "nl-sv-no-da-is-af.tzf.gz", lang: "nl" },
+  sv: { file: "nl-sv-no-da-is-af.tzf.gz", lang: "sv" },
+  no: { file: "nl-sv-no-da-is-af.tzf.gz", lang: "no-Bokmål" },
+  nb: { file: "nl-sv-no-da-is-af.tzf.gz", lang: "no-Bokmål" },
+  nn: { file: "nl-sv-no-da-is-af.tzf.gz", lang: "no-Nynorsk" },
+  da: { file: "nl-sv-no-da-is-af.tzf.gz", lang: "da" },
+  is: { file: "nl-sv-no-da-is-af.tzf.gz", lang: "is" },
+  af: { file: "nl-sv-no-da-is-af.tzf.gz", lang: "af" },
+  ja: { file: "ja.tzf.gz", lang: "ja" },
+  th: { file: "th-lo.tzf.gz", lang: "th" },
+  lo: { file: "th-lo.tzf.gz", lang: "lo" },
+  kk: { file: "kk-ky.tzf.gz", lang: "kk" },
+  ky: { file: "kk-ky.tzf.gz", lang: "ky" },
+  my: { file: "my.tzf.gz", lang: "my" },
+  gu: { file: "gu-bn-pa-si-or-as.tzf.gz", lang: "gu" },
+  bn: { file: "gu-bn-pa-si-or-as.tzf.gz", lang: "bn" },
+  pa: { file: "gu-bn-pa-si-or-as.tzf.gz", lang: "pa" },
+  si: { file: "gu-bn-pa-si-or-as.tzf.gz", lang: "si" },
+  or: { file: "gu-bn-pa-si-or-as.tzf.gz", lang: "or" },
+  as: { file: "gu-bn-pa-si-or-as.tzf.gz", lang: "as" },
+  ta: { file: "ta-te-kn-ml.tzf.gz", lang: "ta" },
+  te: { file: "ta-te-kn-ml.tzf.gz", lang: "te" },
+  kn: { file: "ta-te-kn-ml.tzf.gz", lang: "kn" },
+  ml: { file: "ta-te-kn-ml.tzf.gz", lang: "ml" },
+  hu: { file: "hu-fi-et.tzf.gz", lang: "hu" },
+  fi: { file: "hu-fi-et.tzf.gz", lang: "fi" },
+  et: { file: "hu-fi-et.tzf.gz", lang: "et" },
+  ro: { file: "ro-sq.tzf.gz", lang: "ro" },
+  sq: { file: "ro-sq.tzf.gz", lang: "sq" },
+  el: { file: "el.tzf.gz", lang: "el" },
+  ka: { file: "ka-hy.tzf.gz", lang: "ka" },
+  hy: { file: "ka-hy.tzf.gz", lang: "hy" },
+  yue: { file: "yue.tzf.gz", lang: "yue" },
+  lt: { file: "lt-lv.tzf.gz", lang: "lt" },
+  lv: { file: "lt-lv.tzf.gz", lang: "lv" },
+  am: { file: "am.tzf.gz", lang: "am" },
+  be: { file: "be.tzf.gz", lang: "be" },
+  mn: { file: "mn.tzf.gz", lang: "mn" },
+  tg: { file: "tg.tzf.gz", lang: "tg" },
+  tk: { file: "tk.tzf.gz", lang: "tk" },
+  uz: { file: "uz.tzf.gz", lang: "uz-Latn" },
+  km: { file: "en-km.tzf.gz", lang: "km" },
+  tt: { file: "tt-ba.tzf.gz", lang: "tt" },
+  ba: { file: "tt-ba.tzf.gz", lang: "ba" },
+  ku: { file: "ku.tzf.gz", lang: "ku" },
+};
+
+export function resolveTinyAsrTarget(language: string | undefined): TinyAsrTarget | null {
+  if (!language || language === "auto") return null;
+  const normalized = language.trim().toLowerCase();
+  const base = normalized.split(/[-_]/, 1)[0] ?? "";
+  if (base === "zh") {
+    const traditional =
+      normalized.includes("hant") || normalized.includes("tw") || normalized.includes("hk");
+    return { file: "zh.tzf.gz", lang: traditional ? "zh-Hant" : "zh-Hans" };
+  }
+  return LANGUAGE_TO_TARGET[base] ?? null;
+}
+
+const TinyAsrWordSchema = Schema.Struct({
+  text: Schema.String,
+  start: Schema.optionalKey(Schema.Number),
+  end: Schema.optionalKey(Schema.Number),
+});
+
+const TinyAsrEventSchema = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("commit"),
+    words: Schema.Array(TinyAsrWordSchema),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("replace"),
+    words: Schema.Array(TinyAsrWordSchema),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("partial"),
+    open: Schema.Array(TinyAsrWordSchema),
+    tail: Schema.optionalKey(Schema.Array(TinyAsrWordSchema)),
+  }),
+  Schema.Struct({
+    type: Schema.String,
+  }),
+]);
+
+export type TinyAsrEvent = typeof TinyAsrEventSchema.Type;
+const decodeTinyAsrEvents = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(TinyAsrEventSchema)),
+);
+
+function joinWords(words: ReadonlyArray<string>): string {
+  let out = "";
+  for (const raw of words) {
+    const token = raw.trim();
+    if (!token) continue;
+    if (out.length === 0) {
+      out = token;
+    } else if (/^[,.;:!?)\]]/u.test(token)) {
+      out += token;
+    } else {
+      out += ` ${token}`;
+    }
+  }
+  return out;
+}
+
+function normalizeWordKey(word: string): string {
+  return word
+    .trim()
+    .toLowerCase()
+    .replace(/^[\p{P}]+|[\p{P}]+$/gu, "");
+}
+
+/** Appends `incoming` onto `base`, skipping any overlapping suffix/prefix seam (up to 8 words). */
+function appendWithoutOverlap(base: string[], incoming: ReadonlyArray<string>): void {
+  if (incoming.length === 0) return;
+  const maxOverlap = Math.min(base.length, incoming.length, 8);
+  let overlap = 0;
+  for (let len = maxOverlap; len >= 1; len -= 1) {
+    let matches = true;
+    for (let i = 0; i < len; i += 1) {
+      if (normalizeWordKey(base[base.length - len + i]!) !== normalizeWordKey(incoming[i]!)) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      overlap = len;
+      break;
+    }
+  }
+  for (let i = overlap; i < incoming.length; i += 1) {
+    base.push(incoming[i]!);
+  }
+}
+
+/** Finds any unshown tail of `finalWords` after the already-displayed `lockedWords` without duplicating the seam. */
+function tailAfterLocked(
+  lockedWords: ReadonlyArray<string>,
+  finalWords: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  if (lockedWords.length === 0) return finalWords;
+  if (finalWords.length === 0) return [];
+  // Prefer matching the last 1-3 words of `lockedWords` inside `finalWords` to survive word splits/merges.
+  const maxAnchor = Math.min(3, lockedWords.length, finalWords.length);
+  for (let anchorLen = maxAnchor; anchorLen >= 1; anchorLen -= 1) {
+    const startSearch = Math.max(0, lockedWords.length - anchorLen - 2);
+    for (let pos = finalWords.length - anchorLen; pos >= startSearch; pos -= 1) {
+      let matches = true;
+      for (let i = 0; i < anchorLen; i += 1) {
+        if (
+          normalizeWordKey(finalWords[pos + i]!) !==
+          normalizeWordKey(lockedWords[lockedWords.length - anchorLen + i]!)
+        ) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        return finalWords.slice(pos + anchorLen);
+      }
+    }
+  }
+  return finalWords.length > lockedWords.length ? finalWords.slice(lockedWords.length) : [];
+}
+
+/** Locks each word once followed by a newer word or agreed across two ticks; never rewrites or duplicates shown words. */
+export function createMonotonicTinyAsrStabilizer() {
+  const committedWords: string[] = [];
+  let lockedOpenWords: string[] = [];
+  let previousOpenWords: string[] = [];
+  let lastEmittedCommitted = "";
+  let lastEmittedTentative = "";
+
+  return {
+    apply(events: ReadonlyArray<TinyAsrEvent>, _audioDurationSec: number): SpeechStreamText | null {
+      for (const event of events) {
+        if (event.type === "commit" && "words" in event) {
+          const finalWords = event.words.map((word) => word.text.trim()).filter(Boolean);
+          if (lockedOpenWords.length > 0) {
+            appendWithoutOverlap(committedWords, lockedOpenWords);
+            appendWithoutOverlap(committedWords, tailAfterLocked(lockedOpenWords, finalWords));
+          } else {
+            appendWithoutOverlap(committedWords, finalWords);
+          }
+          lockedOpenWords = [];
+          previousOpenWords = [];
+        } else if (event.type === "replace" && "words" in event) {
+          const next = event.words.map((w) => w.text.trim()).filter(Boolean);
+          if (lockedOpenWords.length > 0) {
+            appendWithoutOverlap(committedWords, lockedOpenWords);
+          }
+          appendWithoutOverlap(committedWords, tailAfterLocked(committedWords, next));
+          lockedOpenWords = [];
+          previousOpenWords = [];
+        } else if (event.type === "partial" && "open" in event) {
+          const currentWords = event.open.map((word) => word.text.trim()).filter(Boolean);
+          let startOffset = 0;
+          if (
+            lockedOpenWords.length === 0 &&
+            committedWords.length > 0 &&
+            currentWords.length > 0 &&
+            normalizeWordKey(committedWords[committedWords.length - 1]!) ===
+              normalizeWordKey(currentWords[0]!)
+          ) {
+            startOffset = 1;
+          }
+          const trimmedCurrent = startOffset > 0 ? currentWords.slice(startOffset) : currentWords;
+          let index = lockedOpenWords.length;
+          while (index < trimmedCurrent.length) {
+            const hasFollower = index < trimmedCurrent.length - 1;
+            const agreedWithPrev =
+              index < previousOpenWords.length &&
+              normalizeWordKey(trimmedCurrent[index]!) ===
+                normalizeWordKey(previousOpenWords[index]!);
+            if (!hasFollower && !agreedWithPrev) break;
+            lockedOpenWords.push(trimmedCurrent[index]!);
+            index += 1;
+          }
+          previousOpenWords = trimmedCurrent;
+        }
+      }
+
+      const committed = joinWords(committedWords);
+      const openText = joinWords(lockedOpenWords);
+      const tentative = committed.length > 0 && openText.length > 0 ? ` ${openText}` : openText;
+      if (committed === lastEmittedCommitted && tentative === lastEmittedTentative) {
+        return null;
+      }
+      lastEmittedCommitted = committed;
+      lastEmittedTentative = tentative;
+      return { committed, tentative };
+    },
+  };
+}
+
+interface WasmMemory {
+  readonly buffer: ArrayBuffer;
+}
+
+interface WasmGlobal {
+  readonly Module: new (bytes: Uint8Array) => object;
+  readonly Instance: new (
+    module: object,
+    imports: Record<string, Record<string, unknown>>,
+  ) => { readonly exports: unknown };
+}
+
+interface TinyAsrWasmExports {
+  readonly memory: WasmMemory;
+  readonly tinyasr_alloc: (size: number) => number;
+  readonly tinyasr_dealloc: (ptr: number, size: number) => void;
+  readonly tinyasr_clock: () => number;
+  readonly tinyasr_load: (
+    modelPtr: number,
+    modelLen: number,
+    vadPtr: number,
+    vadLen: number,
+    errPtr: number,
+    errLen: number,
+  ) => number;
+  readonly tinyasr_session_new: (
+    model: number,
+    langPtr: number,
+    clock: number,
+    beam: number,
+    flags: number,
+    errPtr: number,
+    errLen: number,
+  ) => number;
+  readonly tinyasr_session_push: (session: number, pcmPtr: number, count: number) => number;
+  readonly tinyasr_session_free: (session: number) => void;
+  readonly tinylid_alloc: (size: number) => number;
+  readonly tinylid_dealloc: (ptr: number, size: number) => void;
+  readonly tinylid_load: (modelPtr: number, len: number) => number;
+  readonly tinylid_set_vad: (handle: number, vadPtr: number, vadLen: number) => number;
+  readonly tinylid_speech: (
+    handle: number,
+    audioPtr: number,
+    count: number,
+    outPtr: number,
+  ) => bigint;
+  readonly tinylid_detect: (
+    handle: number,
+    audioPtr: number,
+    count: number,
+    candidatesPtr: number,
+    langOutPtr: number,
+    langOutLen: number,
+    probOutPtr: number,
+  ) => number;
+  readonly tinylid_num_languages: (handle: number) => number;
+  readonly tinylid_language: (handle: number, index: number) => number;
+  readonly tinylid_predict: (
+    handle: number,
+    audioPtr: number,
+    count: number,
+    sampleRate: number,
+    exact: number,
+    probsOut: number,
+  ) => number;
+}
+
+export interface TinyAsrPreviewSession {
+  readonly push: (pcm: Float32Array) => SpeechStreamText | null;
+  readonly dispose: () => void;
+}
+
+export class TinyAsrPreviewService extends Context.Service<
+  TinyAsrPreviewService,
+  {
+    /** Ensures WASM + model pack are downloading in the background (non-blocking). */
+    readonly prewarm: (language: string | undefined) => Effect.Effect<void>;
+    /** Opens a live streaming preview session if assets are ready; otherwise starts background download and returns null. */
+    readonly openSession: (
+      language: string | undefined,
+    ) => Effect.Effect<TinyAsrPreviewSession | null>;
+    /** Frees loaded WASM instances when the speech runtime goes idle. */
+    readonly release: Effect.Effect<void>;
+  }
+>()("t3/speech/tinyasr/TinyAsrPreviewService") {}
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+const readCString = (memory: WasmMemory, ptr: number): string => {
+  if (!ptr) return "";
+  const bytes = new Uint8Array(memory.buffer);
+  let end = ptr;
+  while (end < bytes.length && bytes[end] !== 0) end += 1;
+  return utf8Decoder.decode(bytes.subarray(ptr, end));
+};
+
+const make = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const http = yield* HttpClient.HttpClient;
+  const config = yield* ServerConfig.ServerConfig;
+  const scope = yield* Effect.scope;
+  const services = yield* Effect.context<never>();
+  const runFork = Effect.runForkWith(services);
+  const cacheDir = path.join(config.stateDir, "speech", "tinyasr");
+
+  const inFlightDownloads = new Map<string, Deferred.Deferred<boolean>>();
+  let wasmExports: TinyAsrWasmExports | null = null;
+  let vadBytes: Uint8Array | null = null;
+  const loadedModels = new Map<string, number>();
+  let lidHandle: number | null = null;
+  let lastAutoTarget: TinyAsrTarget | null = null;
+
+  const filePath = (name: string) => path.join(cacheDir, name);
+
+  const fileExists = (name: string) =>
+    fs.stat(filePath(name)).pipe(
+      Effect.map((info) => info.type === "File" && Number(info.size) > 0),
+      Effect.orElseSucceed(() => false),
+    );
+
+  const downloadAsset = Effect.fn("TinyAsrPreviewService.downloadAsset")(function* (
+    name: string,
+    urls: ReadonlyArray<string>,
+  ) {
+    if (yield* fileExists(name)) return true;
+    const existing = inFlightDownloads.get(name);
+    if (existing) {
+      return yield* Deferred.await(existing);
+    }
+    const target = filePath(name);
+    const partial = `${target}.part`;
+    const deferred = Deferred.makeUnsafe<boolean>();
+    inFlightDownloads.set(name, deferred);
+    const run = Effect.gen(function* () {
+      yield* fs.makeDirectory(cacheDir, { recursive: true });
+      for (const url of urls) {
+        const ok = yield* http.execute(HttpClientRequest.get(url)).pipe(
+          Effect.flatMap((response) => {
+            if (response.status !== 200) return Effect.succeed(false);
+            return response.stream.pipe(
+              Stream.run(fs.sink(partial, { flag: "w", mode: 0o600 })),
+              Effect.andThen(fs.rename(partial, target)),
+              Effect.as(true),
+            );
+          }),
+          Effect.timeoutOrElse({
+            duration: "60 seconds",
+            orElse: () => Effect.succeed(false),
+          }),
+          Effect.orElseSucceed(() => false),
+        );
+        if (ok) return true;
+        yield* fs.remove(partial, { force: true }).pipe(Effect.ignore);
+      }
+      return false;
+    }).pipe(
+      Effect.orElseSucceed(() => false),
+      Effect.tap((result) =>
+        Effect.sync(() => {
+          inFlightDownloads.delete(name);
+        }).pipe(Effect.andThen(Deferred.succeed(deferred, result))),
+      ),
+    );
+    yield* Effect.forkIn(run, scope);
+    return yield* Deferred.await(deferred);
+  });
+
+  const startBackgroundDownloads = (language: string | undefined) => {
+    const target = resolveTinyAsrTarget(language) ?? lastAutoTarget;
+    const tasks: Array<Effect.Effect<boolean>> = [
+      downloadAsset(WASM_FILE, [TINYASR_WASM_URL, TINYASR_WASM_FALLBACK_URL]),
+      downloadAsset(SILERO_VAD_FILE, [`${TINYASR_HF_BASE}/${SILERO_VAD_FILE}`]),
+    ];
+    if (!language || language === "auto") {
+      tasks.push(downloadAsset(TINYLID_FILE, [`${TINYASR_HF_BASE}/${TINYLID_FILE}`]));
+    }
+    if (target) {
+      tasks.push(downloadAsset(target.file, [`${TINYASR_HF_BASE}/${target.file}`]));
+    }
+    return Effect.forEach(tasks, (task) => task.pipe(Effect.ignore), {
+      concurrency: 3,
+      discard: true,
+    }).pipe(Effect.forkIn(scope), Effect.asVoid);
+  };
+
+  const ensureWasmLoaded = Effect.fn("TinyAsrPreviewService.ensureWasmLoaded")(function* () {
+    if (wasmExports && vadBytes) return true;
+    const [hasWasm, hasVad] = yield* Effect.all(
+      [fileExists(WASM_FILE), fileExists(SILERO_VAD_FILE)],
+      { concurrency: 2 },
+    );
+    if (!hasWasm || !hasVad) return false;
+    const files = yield* Effect.all(
+      [fs.readFile(filePath(WASM_FILE)), fs.readFile(filePath(SILERO_VAD_FILE))],
+      { concurrency: 2 },
+    ).pipe(Effect.orElseSucceed(() => null));
+    if (!files) return false;
+    const [wasmRaw, vadGz] = files;
+    return yield* Effect.try({
+      try: () => {
+        const wasmRuntime = (globalThis as unknown as { WebAssembly?: WasmGlobal }).WebAssembly;
+        if (!wasmRuntime) return false;
+        const mod = new wasmRuntime.Module(wasmRaw);
+        const inst = new wasmRuntime.Instance(mod, {
+          env: { now: () => performance.now() / 1000 },
+        });
+        wasmExports = inst.exports as TinyAsrWasmExports;
+        vadBytes = new Uint8Array(NodeZlib.gunzipSync(vadGz));
+        return true;
+      },
+      catch: () => false,
+    }).pipe(Effect.orElseSucceed(() => false));
+  });
+
+  const ensureLidLoaded = Effect.fn("TinyAsrPreviewService.ensureLidLoaded")(function* () {
+    if (lidHandle !== null) return true;
+    if (!wasmExports || !vadBytes) return false;
+    if (!(yield* fileExists(TINYLID_FILE))) return false;
+    const rawGz = yield* fs.readFile(filePath(TINYLID_FILE)).pipe(Effect.orElseSucceed(() => null));
+    if (!rawGz) return false;
+    const x = wasmExports;
+    const vad = vadBytes;
+    return yield* Effect.try({
+      try: () => {
+        const bytes = new Uint8Array(NodeZlib.gunzipSync(rawGz));
+        const ptr = x.tinylid_alloc(bytes.byteLength);
+        if (!ptr) return false;
+        let handle = 0;
+        try {
+          new Uint8Array(x.memory.buffer).set(bytes, ptr);
+          handle = x.tinylid_load(ptr, bytes.byteLength);
+        } finally {
+          x.tinylid_dealloc(ptr, bytes.byteLength);
+        }
+        if (!handle) return false;
+        const vadPtr = x.tinylid_alloc(vad.byteLength);
+        if (!vadPtr) return false;
+        try {
+          new Uint8Array(x.memory.buffer).set(vad, vadPtr);
+          x.tinylid_set_vad(handle, vadPtr, vad.byteLength);
+        } finally {
+          x.tinylid_dealloc(vadPtr, vad.byteLength);
+        }
+        lidHandle = handle;
+        return true;
+      },
+      catch: () => false,
+    }).pipe(Effect.orElseSucceed(() => false));
+  });
+
+  const ensurePackLoaded = Effect.fn("TinyAsrPreviewService.ensurePackLoaded")(function* (
+    packFile: string,
+  ) {
+    const cached = loadedModels.get(packFile);
+    if (cached !== undefined) return cached;
+    if (!wasmExports || !vadBytes) return null;
+    if (!(yield* fileExists(packFile))) return null;
+    const rawGz = yield* fs.readFile(filePath(packFile)).pipe(Effect.orElseSucceed(() => null));
+    if (!rawGz) return null;
+    const x = wasmExports;
+    const vad = vadBytes;
+    return yield* Effect.try({
+      try: () => {
+        const modelBytes = new Uint8Array(NodeZlib.gunzipSync(rawGz));
+        const mPtr = x.tinyasr_alloc(modelBytes.byteLength);
+        const vPtr = x.tinyasr_alloc(vad.byteLength);
+        const errPtr = x.tinyasr_alloc(256);
+        let handle = 0;
+        try {
+          if (!mPtr || !vPtr || !errPtr) return null;
+          new Uint8Array(x.memory.buffer).set(modelBytes, mPtr);
+          new Uint8Array(x.memory.buffer).set(vad, vPtr);
+          handle = x.tinyasr_load(mPtr, modelBytes.byteLength, vPtr, vad.byteLength, errPtr, 256);
+        } finally {
+          if (mPtr) x.tinyasr_dealloc(mPtr, modelBytes.byteLength);
+          if (vPtr) x.tinyasr_dealloc(vPtr, vad.byteLength);
+          if (errPtr) x.tinyasr_dealloc(errPtr, 256);
+        }
+        if (!handle) return null;
+        loadedModels.set(packFile, handle);
+        return handle;
+      },
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+  });
+
+  const createNativeSession = (modelHandle: number, lang: string): TinyAsrPreviewSession | null => {
+    const x = wasmExports;
+    if (!x) return null;
+    const langBytes = utf8Encoder.encode(`${lang}\0`);
+    const langPtr = x.tinyasr_alloc(langBytes.byteLength);
+    const errPtr = x.tinyasr_alloc(512);
+    let sessionPtr = 0;
+    try {
+      if (!langPtr || !errPtr) return null;
+      new Uint8Array(x.memory.buffer).set(langBytes, langPtr);
+      new Uint8Array(x.memory.buffer)[errPtr] = 0;
+      sessionPtr = x.tinyasr_session_new(
+        modelHandle,
+        langPtr,
+        x.tinyasr_clock(),
+        1,
+        0,
+        errPtr,
+        512,
+      );
+    } finally {
+      if (langPtr) x.tinyasr_dealloc(langPtr, langBytes.byteLength);
+      if (errPtr) x.tinyasr_dealloc(errPtr, 512);
+    }
+    if (!sessionPtr) return null;
+
+    let activePtr = sessionPtr;
+    let totalSamples = 0;
+    const stabilizer = createMonotonicTinyAsrStabilizer();
+
+    return {
+      push(pcm: Float32Array): SpeechStreamText | null {
+        if (!activePtr || pcm.length === 0) return null;
+        totalSamples += pcm.length;
+        const ptr = x.tinyasr_alloc(pcm.length * 4);
+        if (!ptr) return null;
+        let rawJson = "";
+        try {
+          new Float32Array(x.memory.buffer, ptr, pcm.length).set(pcm);
+          rawJson = readCString(x.memory, x.tinyasr_session_push(activePtr, ptr, pcm.length));
+        } finally {
+          x.tinyasr_dealloc(ptr, pcm.length * 4);
+        }
+        if (!rawJson) return null;
+        const decoded = decodeTinyAsrEvents(rawJson);
+        if (Option.isNone(decoded)) return null;
+        return stabilizer.apply(decoded.value, totalSamples / 16_000);
+      },
+      dispose() {
+        if (!activePtr) return;
+        const ptr = activePtr;
+        activePtr = 0;
+        x.tinyasr_session_free(ptr);
+      },
+    };
+  };
+
+  const loadedCandidateLanguages = (): string => {
+    const langs = new Set<string>();
+    for (const target of Object.values(LANGUAGE_TO_TARGET)) {
+      if (loadedModels.has(target.file)) {
+        langs.add(target.lang);
+      }
+    }
+    if (loadedModels.has("zh.tzf.gz")) {
+      langs.add("zh-Hans");
+    }
+    return [...langs].join(",");
+  };
+
+  /**
+   * Uses Silero VAD + tinylid_detect to measure real speech duration (excluding silence) and
+   * detect the spoken language. Checks all languages first so new language packs can be downloaded,
+   * and also checks loaded packs for higher accuracy on short utterances.
+   */
+  const detectSpeechLanguage = (
+    pcm: Float32Array,
+    candidatesCsv: string,
+  ): {
+    readonly speechSamples: number;
+    readonly target: TinyAsrTarget | null;
+    readonly prob: number;
+  } => {
+    const x = wasmExports;
+    if (!x || lidHandle === null || pcm.length === 0) {
+      return { speechSamples: 0, target: null, prob: 0 };
+    }
+    const aPtr = x.tinylid_alloc(pcm.length * 4);
+    const speechPtr = x.tinylid_alloc(pcm.length * 4);
+    const langOutPtr = x.tinylid_alloc(64);
+    const probOutPtr = x.tinylid_alloc(4);
+    const candBytes = utf8Encoder.encode(`${candidatesCsv}\0`);
+    const candPtr = x.tinylid_alloc(candBytes.byteLength);
+    try {
+      new Float32Array(x.memory.buffer, aPtr, pcm.length).set(pcm);
+      const speechCount = Number(x.tinylid_speech(lidHandle, aPtr, pcm.length, speechPtr));
+      if (speechCount <= 0) {
+        return { speechSamples: 0, target: null, prob: 0 };
+      }
+      new Uint8Array(x.memory.buffer).set(candBytes, candPtr);
+      new Uint8Array(x.memory.buffer)[langOutPtr] = 0;
+      new Float32Array(x.memory.buffer, probOutPtr, 1)[0] = 0;
+      const rc = x.tinylid_detect(
+        lidHandle,
+        aPtr,
+        pcm.length,
+        candidatesCsv.length > 0 ? candPtr : 0,
+        langOutPtr,
+        64,
+        probOutPtr,
+      );
+      if (rc !== 1) {
+        return { speechSamples: speechCount, target: null, prob: 0 };
+      }
+      const detectedCode = readCString(x.memory, langOutPtr);
+      const prob = new Float32Array(x.memory.buffer, probOutPtr, 1)[0] ?? 0;
+      return {
+        speechSamples: speechCount,
+        target: resolveTinyAsrTarget(detectedCode),
+        prob,
+      };
+    } finally {
+      x.tinylid_dealloc(aPtr, pcm.length * 4);
+      x.tinylid_dealloc(speechPtr, pcm.length * 4);
+      x.tinylid_dealloc(langOutPtr, 64);
+      x.tinylid_dealloc(probOutPtr, 4);
+      x.tinylid_dealloc(candPtr, candBytes.byteLength);
+    }
+  };
+
+  // Re-verify spoken language at 0.7s, 2.0s, and 3.5s of *actual speech* (ignoring silence!) so a
+  // brief initial sound never locks the wrong language; if a later check is confident in a different
+  // language, hot-swap the session and replay the buffered audio seamlessly.
+  const MAX_REPLAY_BUFFER_SAMPLES = 16_000 * 12; // Keep up to 12 s of audio for late language switch
+  const RECHECK_SPEECH_THRESHOLDS = [11_200, 32_000, 56_000] as const; // 0.7s, 2.0s, 3.5s of real speech
+
+  const createAutoDetectSession = (): TinyAsrPreviewSession => {
+    const buffered: Float32Array[] = [];
+    let bufferedSamples = 0;
+    let delegate: TinyAsrPreviewSession | null = null;
+    let activeTarget: TinyAsrTarget | null = null;
+    let nextCheckIndex = 0;
+    let samplesSinceCheck = 0;
+    let disposed = false;
+
+    const mergeBuffer = (): Float32Array => {
+      const merged = new Float32Array(bufferedSamples);
+      let offset = 0;
+      for (const chunk of buffered) {
+        merged.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return merged;
+    };
+
+    const switchToTarget = (target: TinyAsrTarget): SpeechStreamText | null => {
+      const handle = loadedModels.get(target.file);
+      if (handle === undefined) {
+        runFork(
+          downloadAsset(target.file, [`${TINYASR_HF_BASE}/${target.file}`]).pipe(Effect.ignore),
+        );
+        return null;
+      }
+      delegate?.dispose();
+      const next = createNativeSession(handle, target.lang);
+      if (!next) {
+        delegate = null;
+        activeTarget = null;
+        return null;
+      }
+      delegate = next;
+      activeTarget = target;
+      lastAutoTarget = target;
+      let latest: SpeechStreamText | null = null;
+      for (const chunk of buffered) {
+        const update = delegate.push(chunk);
+        if (update) latest = update;
+      }
+      return latest;
+    };
+
+    return {
+      push(pcm: Float32Array): SpeechStreamText | null {
+        if (disposed || pcm.length === 0) return null;
+
+        // Retain audio chunks until all language re-verification milestones have completed.
+        if (nextCheckIndex < RECHECK_SPEECH_THRESHOLDS.length) {
+          buffered.push(pcm.slice());
+          bufferedSamples += pcm.length;
+          while (bufferedSamples > MAX_REPLAY_BUFFER_SAMPLES && buffered.length > 1) {
+            bufferedSamples -= buffered.shift()!.length;
+          }
+          samplesSinceCheck += pcm.length;
+
+          // Poll tinylid roughly every 0.5 s until all speech milestones pass.
+          if (samplesSinceCheck >= 8_000) {
+            samplesSinceCheck = 0;
+            const merged = mergeBuffer();
+            const candidatesCsv = loadedCandidateLanguages();
+            // First check among installed/loaded language packs (much higher accuracy on short clips),
+            // and also check unconstrained if confidence is low so missing packs can download in background.
+            const restricted = detectSpeechLanguage(merged, candidatesCsv);
+            const milestone = RECHECK_SPEECH_THRESHOLDS[nextCheckIndex]!;
+            if (restricted.speechSamples >= milestone) {
+              nextCheckIndex += 1;
+              let chosen = restricted.target;
+              let chosenProb = restricted.prob;
+              if (chosenProb < 0.55) {
+                const open = detectSpeechLanguage(merged, "");
+                if (open.target && open.prob > chosenProb + 0.15) {
+                  chosen = open.target;
+                  chosenProb = open.prob;
+                }
+              }
+              const minProb = activeTarget === null ? 0.45 : 0.65;
+              if (
+                chosen &&
+                chosenProb >= minProb &&
+                (activeTarget === null ||
+                  activeTarget.file !== chosen.file ||
+                  activeTarget.lang !== chosen.lang)
+              ) {
+                const switched = switchToTarget(chosen);
+                if (nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length) {
+                  buffered.length = 0;
+                  bufferedSamples = 0;
+                }
+                return switched;
+              }
+              if (
+                activeTarget === null &&
+                nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length &&
+                lastAutoTarget
+              ) {
+                const fallback = switchToTarget(lastAutoTarget);
+                buffered.length = 0;
+                bufferedSamples = 0;
+                return fallback;
+              }
+              if (nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length) {
+                buffered.length = 0;
+                bufferedSamples = 0;
+              }
+            }
+          }
+        }
+
+        return delegate ? delegate.push(pcm) : null;
+      },
+      dispose() {
+        disposed = true;
+        buffered.length = 0;
+        bufferedSamples = 0;
+        delegate?.dispose();
+        delegate = null;
+        activeTarget = null;
+      },
+    };
+  };
+
+  const release = Effect.sync(() => {
+    wasmExports = null;
+    vadBytes = null;
+    loadedModels.clear();
+    lidHandle = null;
+  });
+
+  yield* Effect.addFinalizer(() => release);
+
+  return TinyAsrPreviewService.of({
+    prewarm: Effect.fn("TinyAsrPreviewService.prewarm")((language) =>
+      startBackgroundDownloads(language),
+    ),
+    openSession: Effect.fn("TinyAsrPreviewService.openSession")(function* (language) {
+      yield* startBackgroundDownloads(language);
+      const wasmReady = yield* ensureWasmLoaded();
+      if (!wasmReady) return null;
+
+      const explicitTarget = resolveTinyAsrTarget(language);
+      if (explicitTarget) {
+        const handle = yield* ensurePackLoaded(explicitTarget.file);
+        if (handle === null) return null;
+        return createNativeSession(handle, explicitTarget.lang);
+      }
+
+      // Auto-detect mode: pre-load tinylid + any already-cached language pack on disk.
+      const lidReady = yield* ensureLidLoaded();
+      if (lastAutoTarget) {
+        yield* ensurePackLoaded(lastAutoTarget.file);
+      }
+      // Also pre-load any other cached `.tzf.gz` packs in memory when auto-detecting.
+      const cachedFiles = yield* fs
+        .readDirectory(cacheDir)
+        .pipe(Effect.orElseSucceed(() => [] as Array<string>));
+      for (const entry of cachedFiles) {
+        if (entry.endsWith(".tzf.gz") && !loadedModels.has(entry)) {
+          yield* ensurePackLoaded(entry);
+        }
+      }
+      if (lidReady && loadedModels.size > 0) {
+        return createAutoDetectSession();
+      }
+      if (lastAutoTarget) {
+        const handle = loadedModels.get(lastAutoTarget.file);
+        if (handle !== undefined) return createNativeSession(handle, lastAutoTarget.lang);
+      }
+      return null;
+    }),
+    release,
+  });
+});
+
+export const layer = Layer.effect(TinyAsrPreviewService, make);

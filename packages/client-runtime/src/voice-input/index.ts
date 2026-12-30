@@ -1,3 +1,4 @@
+export { reconcileLiveDictationWithFinal } from "./liveReconcile.ts";
 export {
   VoiceInputController,
   resolveVoiceInputState,

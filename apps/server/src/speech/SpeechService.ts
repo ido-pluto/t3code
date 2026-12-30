@@ -46,6 +46,7 @@ import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
 import { isSpeechPlatformSupported } from "./platform.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
+import * as TinyAsrPreview from "./tinyasr.ts";
 
 const PREPARED_MODEL_IDLE_MS = 5 * 60_000;
 
@@ -220,6 +221,53 @@ const countCue = (text: string, cue: string) => {
   return text.match(pattern)?.length ?? 0;
 };
 
+const CUSTOM_MODEL_ID_PREFIX = "local/";
+
+const fnv1aHex = (value: string): string => {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+};
+
+const humanizeModelFilename = (filePath: string): string => {
+  const base = filePath.split(/[\\/]/).pop() ?? filePath;
+  const stem = base
+    .replace(/\.gguf$/i, "")
+    .replace(/[-_]+/g, " ")
+    .trim();
+  return stem.length > 0 ? stem : "Custom GGUF model";
+};
+
+const makeCustomModelId = (filePath: string, name: string): string => {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return `${CUSTOM_MODEL_ID_PREFIX}${slug || "model"}-${fnv1aHex(filePath)}`;
+};
+
+const customToSpeechModel = (custom: SpeechModelStore.CustomSpeechModel): SpeechModel => ({
+  id: custom.id,
+  revision: "local",
+  name: custom.name,
+  description: custom.description,
+  filename: custom.path.split(/[\\/]/).pop() ?? custom.path,
+  size: custom.size,
+  sha256: "",
+  languages: custom.languages,
+  accuracy: 0,
+  speed: 0,
+  benchmark: { accuracy: {}, secondsPer30s: { cpu: null, accelerated: null } },
+  recommended: false,
+  supportsStreaming: custom.supportsStreaming,
+  supportsLanguageDetection: custom.supportsLanguageDetection,
+  supportsTranslation: custom.supportsTranslation,
+});
+
 const UNLOAD_MILLISECONDS: Record<Exclude<SpeechModelUnloadTimeout, "never">, number> = {
   immediately: 0,
   min_2: 2 * 60_000,
@@ -235,6 +283,9 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const store = yield* SpeechModelStore.SpeechModelStore;
   const cleanupTagger = yield* SpeechCleanupTagger.SpeechCleanupTagger;
+  const tinyAsrPreview = Option.getOrUndefined(
+    yield* Effect.serviceOption(TinyAsrPreview.TinyAsrPreviewService),
+  );
   const nativeRuntime = yield* NativeSpeechRuntime;
   const decodeVoice = yield* makeVoiceDecoder;
   const scope = yield* Effect.scope;
@@ -318,7 +369,10 @@ const make = Effect.gen(function* () {
       clearUnloadTimer();
       lifetime.abort();
       await disposeModel();
-    }).pipe(Effect.andThen(cleanupTagger.release)),
+    }).pipe(
+      Effect.andThen(cleanupTagger.release),
+      Effect.andThen(tinyAsrPreview ? tinyAsrPreview.release : Effect.void),
+    ),
   );
 
   yield* Stream.fromQueue(unloadRequests).pipe(
@@ -335,6 +389,7 @@ const make = Effect.gen(function* () {
               }
               yield* Effect.promise(() => disposeModel().catch(() => undefined)).pipe(
                 Effect.andThen(cleanupTagger.release),
+                Effect.andThen(tinyAsrPreview ? tinyAsrPreview.release : Effect.void),
                 Effect.uninterruptible,
               );
             }),
@@ -348,8 +403,33 @@ const make = Effect.gen(function* () {
     ServerSettings.ServerSettingsService["Service"]["getSettings"]
   >;
 
-  const selectedModel = (settings: SettingsSnapshot): SpeechModel =>
-    getSpeechModel(settings.speechModelId) ?? getSpeechModel(DEFAULT_SPEECH_MODEL_ID)!;
+  type ResolvedSpeechModel = {
+    readonly definition: SpeechModel;
+    readonly customPath?: string;
+  };
+
+  const resolveModelById = Effect.fn("SpeechService.resolveModelById")(function* (
+    modelId: string,
+  ): Effect.fn.Return<ResolvedSpeechModel | undefined> {
+    const catalog = getSpeechModel(modelId);
+    if (catalog) return { definition: catalog };
+    if (!modelId.startsWith(CUSTOM_MODEL_ID_PREFIX)) return undefined;
+    const customList = yield* store.listCustom;
+    const found = customList.find((entry) => entry.id === modelId);
+    return found ? { definition: customToSpeechModel(found), customPath: found.path } : undefined;
+  });
+
+  const selectedModel = Effect.fn("SpeechService.selectedModel")(function* (
+    settings: SettingsSnapshot,
+  ): Effect.fn.Return<ResolvedSpeechModel> {
+    const resolved = yield* resolveModelById(settings.speechModelId);
+    return resolved ?? { definition: getSpeechModel(DEFAULT_SPEECH_MODEL_ID)! };
+  });
+
+  const isResolvedModelReady = (resolved: ResolvedSpeechModel) =>
+    resolved.customPath !== undefined
+      ? store.customPath(resolved.definition.id).pipe(Effect.map((p) => p !== undefined))
+      : store.isReady(resolved.definition);
 
   let silenceRetryAt = 0;
   const acquireSilenceModel = Effect.fn("SpeechService.acquireSilenceModel")(function* (
@@ -418,11 +498,14 @@ const make = Effect.gen(function* () {
       : Effect.failCause(exit.cause);
   });
 
-  const installedModelPath = (definition: SpeechModel) =>
-    store.installedPath(definition).pipe(
+  const installedModelPath = (resolved: ResolvedSpeechModel) =>
+    (resolved.customPath !== undefined
+      ? store.customPath(resolved.definition.id)
+      : store.installedPath(resolved.definition)
+    ).pipe(
       Effect.filterOrFail(
         (modelPath) => modelPath !== undefined,
-        () => new SpeechModelNotFoundError({ modelId: definition.id }),
+        () => new SpeechModelNotFoundError({ modelId: resolved.definition.id }),
       ),
     );
 
@@ -556,8 +639,9 @@ const make = Effect.gen(function* () {
     settings: SettingsSnapshot,
   ): Effect.fn.Return<EnvironmentSpeechStatus> {
     if (unsupportedReason) return { supported: false, reason: unsupportedReason };
-    const definition = selectedModel(settings);
-    const ready = yield* store.isReady(definition);
+    const resolved = yield* selectedModel(settings);
+    const { definition } = resolved;
+    const ready = yield* isResolvedModelReady(resolved);
     const gpuDevices = yield* discoverGpuDevices.pipe(Effect.orElseSucceed(() => []));
     const autoUsesCpu =
       gpuDevices.length === 0 ||
@@ -595,8 +679,25 @@ const make = Effect.gen(function* () {
     settings: SettingsSnapshot,
     includeBenchmarks: boolean,
   ): Effect.fn.Return<SpeechModels> {
-    const selected = selectedModel(settings);
-    const models = yield* Effect.forEach(
+    const selected = yield* selectedModel(settings);
+    const customList = yield* store.listCustom;
+    const customModels: ReadonlyArray<EnvironmentSpeechModel> = customList.map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      description: entry.description,
+      size: entry.size,
+      languages: entry.languages,
+      accuracy: 0,
+      speed: 0,
+      recommended: false,
+      supportsStreaming: entry.supportsStreaming,
+      supportsLanguageDetection: entry.supportsLanguageDetection,
+      supportsTranslation: entry.supportsTranslation,
+      active: selected.definition.id === entry.id,
+      state: "installed",
+      linkedFrom: entry.path,
+    }));
+    const catalogModels = yield* Effect.forEach(
       SPEECH_MODELS,
       (definition) =>
         Effect.all([store.isReady(definition), store.linkedFrom(definition)]).pipe(
@@ -615,7 +716,7 @@ const make = Effect.gen(function* () {
               supportsStreaming: definition.supportsStreaming,
               supportsLanguageDetection: definition.supportsLanguageDetection,
               supportsTranslation: definition.supportsTranslation,
-              active: ready && selected.id === definition.id,
+              active: ready && selected.definition.id === definition.id,
               state: operation
                 ? operation.verifying
                   ? "verifying"
@@ -630,7 +731,7 @@ const make = Effect.gen(function* () {
         ),
       { concurrency: "unbounded" },
     );
-    return { models };
+    return { models: [...customModels, ...catalogModels] };
   });
 
   const freshStatus = (operation: string) =>
@@ -679,9 +780,15 @@ const make = Effect.gen(function* () {
     const { signal } = lifetime;
     const settings = yield* readSettings("model preparation");
     yield* requireSupported;
-    const definition = selectedModel(settings);
+    const resolved = yield* selectedModel(settings);
+    const { definition } = resolved;
     if (closing || downloading?.modelId === definition.id) return;
-    const modelPath = yield* installedModelPath(definition);
+    if (!definition.supportsStreaming && tinyAsrPreview) {
+      yield* tinyAsrPreview.prewarm(
+        definition.languages.length === 1 ? definition.languages[0] : "auto",
+      );
+    }
+    const modelPath = yield* installedModelPath(resolved);
     const vadPath = yield* store.installedPath(SILERO_VAD);
     // The load and its deadline run in the service scope: a client that leaves must not abort a
     // load a recording may be waiting on, and a stalled load must still end.
@@ -735,13 +842,14 @@ const make = Effect.gen(function* () {
   const transcribe: SpeechService["Service"]["transcribe"] = Effect.fn("SpeechService.transcribe")(
     function* (audioBytes, options, encoding = "float32") {
       const settings = yield* readSettings("transcription");
+      const resolved = yield* selectedModel(settings);
+      const { definition } = resolved;
       return yield* exclusive(
         "transcription",
         Effect.gen(function* () {
           yield* requireSupported;
-          const definition = selectedModel(settings);
           const [modelPath, installedVadPath] = yield* Effect.all(
-            [installedModelPath(definition), store.installedPath(SILERO_VAD)],
+            [installedModelPath(resolved), store.installedPath(SILERO_VAD)],
             { concurrency: "unbounded" },
           );
           // Bound decoded PCM16 to the same duration as a 1 GiB Float32 upload.
@@ -851,7 +959,7 @@ const make = Effect.gen(function* () {
             ),
           );
         }),
-        () => downloading?.modelId === selectedModel(settings).id,
+        () => downloading?.modelId === definition.id,
       );
     },
   );
@@ -871,6 +979,7 @@ const make = Effect.gen(function* () {
     let closed = false;
     let started = false;
     let loaded: LoadedModel | undefined;
+    let tinyAsrSession: TinyAsrPreview.TinyAsrPreviewSession | null = null;
     yield* Effect.acquireRelease(
       Effect.suspend(() => {
         if (closing || activeOperation) return Effect.fail(new SpeechBusyError({ operation }));
@@ -890,6 +999,13 @@ const make = Effect.gen(function* () {
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         closed = true;
+        yield* Effect.try({
+          try: () => {
+            tinyAsrSession?.dispose();
+          },
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+        tinyAsrSession = null;
         if (!finished) {
           const dispose = Effect.promise(async () => {
             controller.abort();
@@ -910,20 +1026,37 @@ const make = Effect.gen(function* () {
       }),
     );
     const settings = yield* readSettings(operation);
-    const definition = selectedModel(settings);
+    const resolved = yield* selectedModel(settings);
+    const { definition } = resolved;
     if (downloading?.modelId === definition.id) return yield* new SpeechBusyError({ operation });
     const language = effectiveSpeechLanguage(definition, options.speechLanguage);
     const customWords = normalizeSpeechCustomWords(options.speechCustomWords).terms;
     const recognitionWords = speechRecognitionWords(options.speechHints, customWords);
     let correct: (text: string) => string = (text) => text;
     const [modelPath, installedVadPath] = yield* Effect.all(
-      [installedModelPath(definition), store.installedPath(SILERO_VAD)],
+      [installedModelPath(resolved), store.installedPath(SILERO_VAD)],
       { concurrency: "unbounded" },
     );
     let streamModel = yield* attempt(operation, () =>
       loadModel(modelPath, definition, signal, settings.speechAcceleration, installedVadPath),
     );
     loaded = streamModel;
+    const willTranslateToEnglish =
+      options.speechTranslateToEnglish &&
+      !streamModel.supportsStreaming &&
+      definition.supportsTranslation &&
+      streamModel.supportsTranslation &&
+      language !== "en";
+    if (
+      wire.partialText &&
+      !streamModel.supportsStreaming &&
+      !willTranslateToEnglish &&
+      tinyAsrPreview
+    ) {
+      tinyAsrSession = yield* tinyAsrPreview
+        .openSession(language)
+        .pipe(Effect.orElseSucceed(() => null));
+    }
     const vadPath = yield* silenceModelPath(streamModel, options, streamModel.supportsStreaming);
     let translateToEnglish = false;
     // Native streaming decoders ignore vocabulary, so a stream with dictionary terms decodes
@@ -953,7 +1086,9 @@ const make = Effect.gen(function* () {
         ...(translateToEnglish ? { task: "translate", targetLanguage: "en" } : {}),
         ...(vocabulary ? { vocabulary } : {}),
       };
-      await streamModel.begin(nativeOptions, options.speechSilenceFiltering, vadPath);
+      // When TinyASR handles live streaming preview, the backend model only buffers for the final pass.
+      const livePreview = wire.partialText && !streamModel.supportsStreaming && !tinyAsrSession;
+      await streamModel.begin(nativeOptions, options.speechSilenceFiltering, vadPath, livePreview);
       correct = makeSpeechTextCorrector(vocabulary ? [] : customWords, options.speechCustomWords);
       started = true;
     };
@@ -1016,6 +1151,17 @@ const make = Effect.gen(function* () {
             });
           const pcm = decodeSpeechPcm(bytes, wire.audioEncoding);
           if (finalPass() || shouldRetainForRetry()) received.push(pcm);
+          let tinyPreview: ReturnType<TinyAsrPreview.TinyAsrPreviewSession["push"]> = null;
+          if (tinyAsrSession) {
+            try {
+              tinyPreview = tinyAsrSession.push(pcm);
+            } catch {
+              try {
+                tinyAsrSession.dispose();
+              } catch {}
+              tinyAsrSession = null;
+            }
+          }
           let update: Awaited<ReturnType<LoadedModel["feed"]>> | undefined;
           try {
             update = await streamModel.feed(pcm);
@@ -1027,24 +1173,29 @@ const make = Effect.gen(function* () {
             lastCorrectedCommitted = "";
           }
           if (update) lastNativeRevision = update.revision;
-          if (wire.partialText && update?.text) {
-            if (update.text.committed !== lastRawCommitted) {
-              lastRawCommitted = update.text.committed;
-              lastCorrectedCommitted = correct(update.text.committed);
+          const previewText = tinyAsrSession ? tinyPreview : (update?.text ?? null);
+          if (wire.partialText && previewText) {
+            if (previewText.committed !== lastRawCommitted) {
+              lastRawCommitted = previewText.committed;
+              lastCorrectedCommitted = correct(previewText.committed);
             }
           }
           return {
             revision: revisionBase + (update?.revision ?? lastNativeRevision),
             text:
-              wire.partialText && update?.text
+              wire.partialText && previewText
                 ? {
                     committed: lastCorrectedCommitted,
-                    tentative: correct(update.text.tentative),
+                    tentative: correct(previewText.tentative),
                   }
                 : null,
           };
         }),
       finish: run(async () => {
+        try {
+          tinyAsrSession?.dispose();
+        } catch {}
+        tinyAsrSession = null;
         let text: string;
         try {
           text = await streamModel.finish().catch(async (cause: unknown) => {
@@ -1102,6 +1253,7 @@ const make = Effect.gen(function* () {
         "model unload",
         requireSupported.pipe(
           Effect.andThen(attempt("model unload", unloadModel)),
+          Effect.andThen(tinyAsrPreview ? tinyAsrPreview.release : Effect.void),
           Effect.uninterruptible,
         ),
         () => false,
@@ -1130,8 +1282,8 @@ const make = Effect.gen(function* () {
       exclusive(
         "model selection",
         Effect.gen(function* () {
-          const definition = getSpeechModel(modelId);
-          if (!definition || !(yield* store.isReady(definition)))
+          const resolved = yield* resolveModelById(modelId);
+          if (!resolved || !(yield* isResolvedModelReady(resolved)))
             return yield* new SpeechModelNotFoundError({ modelId });
           yield* attempt("model selection", unloadModel);
           yield* writeSettings("model selection", { speechModelId: modelId });
@@ -1151,16 +1303,24 @@ const make = Effect.gen(function* () {
         "model removal",
         Effect.gen(function* () {
           const settings = yield* readSettings("model removal");
-          const definition = getSpeechModel(modelId);
-          if (!definition) return yield* new SpeechModelNotFoundError({ modelId });
+          const resolved = yield* resolveModelById(modelId);
+          if (!resolved) return yield* new SpeechModelNotFoundError({ modelId });
           yield* attempt("model removal", async () => {
             await loading?.catch(() => undefined);
             if (loadedModelId === modelId) await disposeModel();
           });
-          yield* store
-            .remove(definition)
-            .pipe(Effect.mapError((cause) => speechError("model removal", cause)));
-          if (selectedModel(settings).id !== modelId) return;
+          yield* (
+            resolved.customPath !== undefined
+              ? store.removeCustom(modelId)
+              : store.remove(resolved.definition)
+          ).pipe(Effect.mapError((cause) => speechError("model removal", cause)));
+          const current = yield* selectedModel(settings);
+          if (current.definition.id !== modelId) return;
+          const remainingCustom = yield* store.listCustom;
+          if (remainingCustom[0]) {
+            yield* writeSettings("model removal", { speechModelId: remainingCustom[0].id });
+            return;
+          }
           const candidates = yield* Effect.forEach(
             SPEECH_MODELS.filter((candidate) => candidate.id !== modelId),
             (candidate) =>
@@ -1177,13 +1337,88 @@ const make = Effect.gen(function* () {
       const settings = yield* readSettings("model linking");
       const linked = yield* exclusive(
         "model linking",
-        store
-          .link(SPEECH_MODELS, source)
-          .pipe(Effect.mapError((cause) => speechError("model linking", cause))),
+        Effect.gen(function* () {
+          const catalogLinked = yield* store
+            .link(SPEECH_MODELS, source)
+            .pipe(Effect.mapError((cause) => speechError("model linking", cause)));
+          if (catalogLinked.length > 0) {
+            return catalogLinked.map((entry) => entry.id);
+          }
+          const candidate = yield* store.inspectLocalGguf(source);
+          if (!candidate) return [] as ReadonlyArray<string>;
+          // Do not register catalog files already managed inside the speech models directory.
+          const managedCatalogPaths = yield* Effect.forEach(
+            SPEECH_MODELS,
+            (catalogModel) => store.installedPath(catalogModel),
+            { concurrency: "unbounded" },
+          );
+          if (managedCatalogPaths.some((installed) => installed === candidate.path)) {
+            return [] as ReadonlyArray<string>;
+          }
+          // Validate the GGUF file directly with the native speech runtime so unsupported
+          // non-speech GGUF files (such as LLMs) are rejected cleanly.
+          const probed = yield* Effect.tryPromise({
+            try: async (signal) => {
+              const loaded = await nativeRuntime.loadNativeSpeechModel(
+                candidate.path,
+                AbortSignal.any([signal, lifetime.signal]),
+                undefined,
+                "cpu",
+              );
+              try {
+                return {
+                  languages: loaded.languages,
+                  supportsStreaming: loaded.supportsStreaming,
+                  supportsTranslation: loaded.supportsTranslation,
+                };
+              } finally {
+                await loaded.dispose().catch(() => undefined);
+              }
+            },
+            catch: () => new SpeechModelUnmatchedError({ source }),
+          }).pipe(
+            Effect.timeoutOrElse({
+              duration: "1 minute",
+              orElse: () => Effect.fail(new SpeechModelUnmatchedError({ source })),
+            }),
+          );
+          const normalizedLanguages = [
+            ...new Set(
+              probed.languages
+                .map((code) => code.trim().toLowerCase().split(/[-_]/, 1)[0] ?? "")
+                .filter((code) => code.length >= 2),
+            ),
+          ];
+          const languages = normalizedLanguages.length > 0 ? normalizedLanguages : ["en"];
+          const name = candidate.metadata.name?.trim() || humanizeModelFilename(candidate.path);
+          const metaParts = [candidate.metadata.architecture, candidate.metadata.sizeLabel].filter(
+            (part): part is string => Boolean(part && part.trim().length > 0),
+          );
+          const description =
+            metaParts.length > 0
+              ? `Custom local GGUF speech model (${metaParts.join(", ")})`
+              : "Custom local GGUF speech model";
+          const entry: SpeechModelStore.CustomSpeechModel = {
+            id: makeCustomModelId(candidate.path, name),
+            name,
+            description,
+            path: candidate.path,
+            size: candidate.size,
+            languages,
+            supportsStreaming: probed.supportsStreaming,
+            supportsLanguageDetection: languages.length > 1,
+            supportsTranslation: probed.supportsTranslation,
+          };
+          yield* store
+            .registerCustom(entry)
+            .pipe(Effect.mapError((cause) => speechError("model linking", cause)));
+          return [entry.id] as ReadonlyArray<string>;
+        }),
       );
-      const first = linked[0]?.id;
+      const first = linked[0];
       if (first === undefined) return yield* new SpeechModelUnmatchedError({ source });
-      if (!(yield* store.isReady(selectedModel(settings))))
+      const current = yield* selectedModel(settings);
+      if (!(yield* isResolvedModelReady(current)))
         yield* writeSettings("model linking", { speechModelId: first });
       return yield* modelsEffect;
     }),

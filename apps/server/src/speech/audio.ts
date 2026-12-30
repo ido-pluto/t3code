@@ -148,6 +148,12 @@ export function createSpeechAudio(config: {
     },
     audio: () => raw(0, length),
     samples: () => length,
+    /** Uncommitted filtered speech currently buffered in the open window (non-destructive). */
+    preview(): Float32Array {
+      const samples = Math.min(length, probs.length * frame);
+      if (config.nativeStreaming || samples <= start) return emptyPcm;
+      return read(start, samples);
+    },
     take(final = false): Float32Array[] {
       const samples = Math.min(length, probs.length * frame);
       // Preserve a very short utterance or syllable stopped before onset confirms.

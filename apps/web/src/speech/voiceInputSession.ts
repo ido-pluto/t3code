@@ -79,6 +79,13 @@ export type VoiceInputTarget = {
   readonly open: (() => void) | null;
   readonly waitForDraft?: VoiceInputControllerDependencies["waitForDraft"];
   readonly waitForSubmission?: VoiceInputControllerDependencies["waitForDraft"];
+  readonly reconcileLiveDraft?:
+    | ((finalTranscript: string) => {
+        readonly transcript: string;
+        readonly draft: DraftInput;
+        readonly allowEmpty?: boolean;
+      } | null)
+    | undefined;
   readonly readDraft: () => DraftInput | null;
   readonly commitDraft: (text: string, selection: DraftInput["selection"]) => void;
   readonly readContext: () => VoiceRecordingContext;
@@ -307,6 +314,16 @@ export class VoiceInputSession {
         return waiting.then(() =>
           signal.aborted ? undefined : this.target?.waitForDraft?.(signal),
         );
+      },
+      reconcileLiveDraft: (finalTranscript) => {
+        const target = this.target;
+        const reconciled = target?.reconcileLiveDraft?.(finalTranscript);
+        if (!target || !reconciled) return null;
+        return {
+          transcript: reconciled.transcript,
+          draft: { ownerKey: target.ownerKey, ...reconciled.draft },
+          ...(reconciled.allowEmpty ? { allowEmpty: true } : {}),
+        };
       },
       readDraft: (): VoiceDraftSnapshot | null => {
         const target = this.target;

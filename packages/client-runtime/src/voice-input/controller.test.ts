@@ -613,4 +613,55 @@ describe("VoiceInputController", () => {
     expect(harness.controller.currentState.error).toBe("Audio route changed");
     expect(harness.deleted).toEqual(["file:///voice.m4a", "file:///reset-empty.m4a"]);
   });
+
+  it("reconciles live-edited dictation text against the final transcript before committing", async () => {
+    const transcribe = vi.fn(async () => "hello wrong world today");
+    const harness = createHarness({
+      getTranscriber: () => ({
+        prepare: async () => preparedTranscription(transcribe),
+      }),
+      reconcileLiveDraft: () => ({
+        transcript: "hello world today",
+        draft: draft({ text: "prefix  suffix", selection: { start: 7, end: 7 } }),
+        allowEmpty: true,
+      }),
+    });
+    harness.setDraft(draft({ text: "prefix  suffix", selection: { start: 7, end: 7 } }));
+    await harness.controller.start();
+    await harness.controller.stop();
+
+    expect(harness.commits).toEqual([
+      {
+        text: "prefix hello world today suffix",
+        selection: { start: 24, end: 24 },
+      },
+    ]);
+    expect(harness.controller.currentState.phase).toBe("idle");
+  });
+
+  it("commits cleanly without no-speech error when the user deletes all live-dictated text", async () => {
+    const transcribe = vi.fn(async () => "deleted phrase");
+    const harness = createHarness({
+      getTranscriber: () => ({
+        prepare: async () => preparedTranscription(transcribe),
+      }),
+      reconcileLiveDraft: () => ({
+        transcript: "",
+        draft: draft({ text: "keep this", selection: { start: 9, end: 9 } }),
+        allowEmpty: true,
+      }),
+    });
+    harness.setDraft(draft({ text: "keep this", selection: { start: 9, end: 9 } }));
+    await harness.controller.start();
+    await harness.controller.stop();
+
+    expect(harness.commits).toEqual([
+      {
+        text: "keep this",
+        selection: { start: 9, end: 9 },
+      },
+    ]);
+    expect(harness.controller.currentState.phase).toBe("idle");
+    expect(harness.controller.currentState.error).toBeNull();
+  });
 });

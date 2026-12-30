@@ -56,3 +56,19 @@ it("plans at pauses while recording and preserves ordered audio and final tails"
   expect(chunks.every((chunk) => chunk.length <= 40 * 16000)).toBe(true);
   expect(chunks.at(-1)!.length).toBeGreaterThanOrEqual(5 * 16000);
 });
+
+it("exposes uncommitted speech via preview() without mutating take() boundaries", () => {
+  const audio = make({ filterSilence: true });
+  const pcm = frames(60);
+  for (let i = 0; i < 60; i++) {
+    audio.append(pcm.subarray(i * frame, (i + 1) * frame));
+    audio.score(i, [i >= 10 && i < 20 ? 0.9 : 0]);
+  }
+  const live = audio.preview();
+  expect(live.length).toBeGreaterThan(0);
+  // Calling preview() twice is non-destructive and take(true) still returns the full utterance.
+  expect(audio.preview().length).toBe(live.length);
+  const finalChunks = audio.take(true);
+  expect(finalChunks.length).toBe(1);
+  expect(finalChunks[0]!.length).toBeGreaterThanOrEqual(live.length);
+});
