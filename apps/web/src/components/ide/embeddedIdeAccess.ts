@@ -34,6 +34,8 @@ const embeddedIdeAccessAtom = Atom.family((environmentId: EnvironmentId) =>
 
 export interface ResolvedEmbeddedIdeFrame {
   readonly url: string;
+  /** Direct loopback URL on the environment for Electron's authenticated loopback tunnel. */
+  readonly tunnelUrl: string | null;
   readonly adapter: EmbeddedIdeAdapterId;
 }
 
@@ -94,8 +96,14 @@ export async function ensureEmbeddedIdeFrameUrl(input: {
     frameUrl.searchParams.set(key, value);
   }
 
+  const tunnelUrl =
+    decoded.value.port !== undefined
+      ? new URL(decoded.value.entryPath, `http://127.0.0.1:${decoded.value.port}`).toString()
+      : null;
+
   return {
     url: frameUrl.toString(),
+    tunnelUrl,
     adapter: decoded.value.adapter,
   };
 }

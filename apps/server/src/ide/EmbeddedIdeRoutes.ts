@@ -347,15 +347,20 @@ const resolveExternalOrigin = (
   return `${proto}://${authority}`.toLowerCase();
 };
 
-const isOriginAllowedForProxy = (
+export const isOriginAllowedForProxy = (
   request: HttpServerRequest.HttpServerRequest,
   url: URL,
 ): boolean => {
   const rawOrigin = request.headers.origin;
   if (!rawOrigin) return false;
+  const authority = resolveExternalAuthority(request);
+  if (!authority) return false;
+  const normalizedOrigin = rawOrigin.trim().toLowerCase();
   const expected = resolveExternalOrigin(request, url);
-  if (expected === null) return false;
-  return rawOrigin.trim().toLowerCase() === expected;
+  if (expected !== null && normalizedOrigin === expected) return true;
+  // Behind TLS-terminating relays or reverse proxies that omit `x-forwarded-proto`, the browser
+  // sends `Origin: https://<authority>` while the internal hop arrives over plain HTTP.
+  return normalizedOrigin === `https://${authority}`.toLowerCase();
 };
 
 const timingSafeTokenEquals = (provided: string, expected: string): boolean => {
@@ -380,14 +385,29 @@ const isLoopbackHostname = (hostname: string): boolean => {
   );
 };
 
-const isSecureProxyRequest = (request: HttpServerRequest.HttpServerRequest, url: URL): boolean => {
+export const isSecureProxyRequest = (
+  request: HttpServerRequest.HttpServerRequest,
+  url: URL,
+): boolean => {
   const forwardedProto = request.headers["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase();
   if (forwardedProto === "https") return true;
   if (url.protocol === "https:") return true;
-  const socket = NodeHttpServerRequest.toIncomingMessage(request).socket as {
-    encrypted?: boolean;
-  };
-  return socket.encrypted === true;
+  const authority = resolveExternalAuthority(request);
+  if (
+    authority &&
+    request.headers.origin?.trim().toLowerCase() === `https://${authority}`.toLowerCase()
+  ) {
+    return true;
+  }
+  if (forwardedProto === "http") return false;
+  try {
+    const socket = NodeHttpServerRequest.toIncomingMessage(request).socket as
+      | { encrypted?: boolean }
+      | undefined;
+    return socket?.encrypted === true;
+  } catch {
+    return false;
+  }
 };
 
 const authenticateProxyRequest = Effect.fn("EmbeddedIdeRoutes.authenticateProxyRequest")(function* (

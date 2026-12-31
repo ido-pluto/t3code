@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EmbeddedIdeAdapterId } from "@t3tools/contracts/embeddedIde";
 import { useGT } from "gt-react";
@@ -12,7 +13,12 @@ import {
   type ReactNode,
 } from "react";
 
+import { tunnelsEnvironmentLoopback } from "../../browser/browserTargetResolver";
+import { usePreviewWebviewConfig } from "../../browser/previewWebviewConfigState";
+import { environmentCatalog } from "../../connection/catalog";
+import { isElectron } from "../../env";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { cn } from "../../lib/utils";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../../workspaceTitlebar";
 import { Button } from "../ui/button";
@@ -24,11 +30,87 @@ import {
 } from "./embeddedIdeAccess";
 import { type CachedIdeWorkspace, useEmbeddedIdeStore } from "./embeddedIdeStore";
 
+const EMBEDDED_IDE_WEBVIEW_PROFILE_ID = "embedded-ide";
+
 interface WorkspaceFrameState {
   readonly status: "loading" | "ready" | "error";
   readonly url: string | null;
+  readonly tunnelUrl: string | null;
   readonly error: string | null;
 }
+
+interface EmbeddedIdeWebviewElement extends HTMLElement {
+  src: string;
+  partition: string;
+  webpreferences?: string;
+}
+
+interface WebviewDidFailLoadEvent extends Event {
+  readonly errorCode?: number;
+  readonly errorDescription?: string;
+  readonly isMainFrame?: boolean;
+}
+
+/**
+ * Renders remote VS Code inside a dedicated Electron `<webview>` whose partition routes
+ * `127.0.0.1` traffic through T3 Code's authenticated `/api/preview/tunnel`. This guarantees a
+ * first-party Secure Context over Tailscale HTTP, LAN, SSH, and T3 Connect Relay alike.
+ */
+const EmbeddedIdeTunnelWebview = memo(function EmbeddedIdeTunnelWebview({
+  environmentId,
+  src,
+  title,
+  onLoadError,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly src: string;
+  readonly title: string;
+  readonly onLoadError: (message: string) => void;
+}) {
+  const gt = useGT();
+  const webviewConfig = usePreviewWebviewConfig(environmentId, EMBEDDED_IDE_WEBVIEW_PROFILE_ID);
+  const onLoadErrorStable = useStableCallback(onLoadError);
+
+  const attachWebviewRef = useStableCallback((rawNode: HTMLElement | null) => {
+    const node = rawNode as EmbeddedIdeWebviewElement | null;
+    if (!node) return;
+    const handleDidFailLoad = (rawEvent: Event) => {
+      const event = rawEvent as WebviewDidFailLoadEvent;
+      // Ignore subframe aborts and normal navigations (-3 = ERR_ABORTED).
+      if (event.isMainFrame === false || event.errorCode === -3) return;
+      const detail = event.errorDescription || `Error ${event.errorCode ?? "unknown"}`;
+      onLoadErrorStable(
+        `Embedded VS Code could not connect through the remote tunnel (${detail}). Ensure Preview Tunnel is enabled on the remote environment.`,
+      );
+    };
+    node.addEventListener("did-fail-load", handleDidFailLoad);
+    return () => {
+      node.removeEventListener("did-fail-load", handleDidFailLoad);
+    };
+  });
+
+  if (webviewConfig === null) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
+        <Code2Icon className="size-7 animate-pulse text-muted-foreground" />
+        <p className="text-xs text-muted-foreground">{gt`Starting embedded VS Code…`}</p>
+      </div>
+    );
+  }
+
+  return (
+    <webview
+      ref={attachWebviewRef}
+      // Electron requires allowpopups at element attachment for OAuth sign-in / Settings Sync.
+      {...({ allowpopups: "true" } as unknown as { readonly allowpopups?: boolean })}
+      src={src}
+      partition={webviewConfig.partition}
+      webpreferences={webviewConfig.webPreferences}
+      aria-label={title}
+      className="h-full w-full flex-1 border-0 bg-background"
+    />
+  );
+});
 
 const EmbeddedIdePathInput = memo(function EmbeddedIdePathInput({
   environmentId,
@@ -192,9 +274,13 @@ const EmbeddedIdeWorkspaceFrame = memo(function EmbeddedIdeWorkspaceFrame({
   readonly onRetry: () => void;
 }) {
   const gt = useGT();
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const target = catalog.entries.get(workspace.environmentId)?.target;
+  const usesRemoteTunnel = isElectron && tunnelsEnvironmentLoopback(target);
   const [state, setState] = useState<WorkspaceFrameState>({
     status: "loading",
     url: null,
+    tunnelUrl: null,
     error: null,
   });
 
@@ -208,7 +294,12 @@ const EmbeddedIdeWorkspaceFrame = memo(function EmbeddedIdeWorkspaceFrame({
     })
       .then((resolved) => {
         if (!cancelled) {
-          setState({ status: "ready", url: resolved.url, error: null });
+          setState({
+            status: "ready",
+            url: resolved.url,
+            tunnelUrl: resolved.tunnelUrl,
+            error: null,
+          });
         }
       })
       .catch((error: unknown) => {
@@ -216,6 +307,7 @@ const EmbeddedIdeWorkspaceFrame = memo(function EmbeddedIdeWorkspaceFrame({
           setState({
             status: "error",
             url: null,
+            tunnelUrl: null,
             error: error instanceof Error ? error.message : String(error),
           });
         }
@@ -225,19 +317,30 @@ const EmbeddedIdeWorkspaceFrame = memo(function EmbeddedIdeWorkspaceFrame({
     };
   }, [adapter, workspace.environmentId, workspace.folderPath]);
 
+  const title = gt`Embedded VS Code: ${{ folder: workspace.folderPath }}`;
+
   return (
     <div
       className={cn(
-        "relative flex h-full w-full min-h-0 min-w-0 flex-1 flex-col",
-        !active && "hidden",
+        "absolute inset-0 flex h-full w-full min-h-0 min-w-0 flex-1 flex-col",
+        !active && "invisible pointer-events-none",
       )}
       aria-hidden={!active}
     >
-      {state.status === "ready" && state.url !== null ? (
+      {state.status === "ready" && usesRemoteTunnel && state.tunnelUrl !== null ? (
+        <EmbeddedIdeTunnelWebview
+          environmentId={workspace.environmentId}
+          src={state.tunnelUrl}
+          title={title}
+          onLoadError={(message) =>
+            setState((prev) => ({ ...prev, status: "error", error: message }))
+          }
+        />
+      ) : state.status === "ready" && state.url !== null ? (
         // oxlint-disable-next-line react/iframe-missing-sandbox -- VS Code serve-web requires scripts, WebSockets, IndexedDB, and cookies on its authenticated proxy origin
         <iframe
           src={state.url}
-          title={gt`Embedded VS Code: ${{ folder: workspace.folderPath }}`}
+          title={title}
           className="h-full w-full flex-1 border-0 bg-background"
           allow="clipboard-read; clipboard-write"
         />

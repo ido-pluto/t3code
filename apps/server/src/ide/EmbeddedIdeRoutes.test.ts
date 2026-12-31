@@ -1,8 +1,12 @@
+import { EmbeddedIdeEnsureResponseSchema } from "@t3tools/contracts/embeddedIde";
 import * as Cookies from "effect/http/Cookies";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildProxyResponseCookies } from "./EmbeddedIdeRoutes.ts";
+import { buildProxyResponseCookies, isOriginAllowedForProxy } from "./EmbeddedIdeRoutes.ts";
 
 describe("buildProxyResponseCookies", () => {
   it("emits separate Set-Cookie headers and preserves raw unencoded slashes in upstream values", () => {
@@ -80,5 +84,54 @@ describe("buildProxyResponseCookies", () => {
     expect(authHeader).toContain("SameSite=Lax");
     expect(authHeader).not.toContain("Secure");
     expect(authHeader).not.toContain("Partitioned");
+  });
+});
+
+describe("EmbeddedIdeEnsureResponseSchema and proxy origin checks", () => {
+  const decodeEnsure = Schema.decodeUnknownOption(EmbeddedIdeEnsureResponseSchema);
+
+  it("decodes ensure responses with optional loopback port for desktop tunneling", () => {
+    const withPort = decodeEnsure({
+      adapter: "vscode",
+      proxyPath: "/api/ide/proxy/vscode",
+      token: "tok",
+      entryPath: "/api/ide/proxy/vscode/?folder=%2Frepo",
+      port: 37740,
+    });
+    expect(Option.isSome(withPort)).toBe(true);
+    if (Option.isSome(withPort)) {
+      expect(withPort.value.port).toBe(37740);
+    }
+
+    const legacyWithoutPort = decodeEnsure({
+      adapter: "vscode",
+      proxyPath: "/api/ide/proxy/vscode",
+      token: "tok",
+      entryPath: "/api/ide/proxy/vscode/?folder=%2Frepo",
+    });
+    expect(Option.isSome(legacyWithoutPort)).toBe(true);
+  });
+
+  it("allows https Origin behind TLS-terminating relays without x-forwarded-proto and rejects mismatched hosts", () => {
+    const relayUrl = new URL("http://env.relay.example/api/ide/proxy/vscode/");
+    const tlsTerminatedReq = HttpServerRequest.fromWeb(
+      new Request(relayUrl.toString(), {
+        headers: {
+          host: "env.relay.example",
+          origin: "https://env.relay.example",
+        },
+      }),
+    );
+    expect(isOriginAllowedForProxy(tlsTerminatedReq, relayUrl)).toBe(true);
+
+    const evilOriginReq = HttpServerRequest.fromWeb(
+      new Request(relayUrl.toString(), {
+        headers: {
+          host: "env.relay.example",
+          origin: "https://evil.example",
+        },
+      }),
+    );
+    expect(isOriginAllowedForProxy(evilOriginReq, relayUrl)).toBe(false);
   });
 });

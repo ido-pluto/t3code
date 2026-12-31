@@ -53,6 +53,11 @@ interface ManagedIdeProcess {
 
 const STARTUP_TIMEOUT = "20 seconds";
 const URL_READY_PATTERN = /http:\/\/(?:127\.0\.0\.1|localhost):(\d+)/u;
+// Prefer a stable loopback port so tunneled desktop webviews keep the same origin (and therefore
+// persistent IndexedDB, themes, and Settings Sync accounts) across server restarts.
+const PREFERRED_IDE_LOOPBACK_PORT: Readonly<Record<EmbeddedIdeAdapterId, number>> = {
+  vscode: 37740,
+};
 
 const DESKTOP_ONLY_VSCODE_SETTING_PREFIXES = ["update.", "remote.", "chat."] as const;
 
@@ -74,6 +79,7 @@ const EMBEDDED_WEB_REQUIRED_OVERRIDES: Readonly<Record<string, unknown>> = {
   "workbench.startupEditor": "none",
   "chat.disableAIFeatures": true,
   "chat.commandCenter.enabled": false,
+  "security.workspace.trust.enabled": false,
   "window.autoDetectColorScheme": false,
 };
 
@@ -373,16 +379,22 @@ const make = Effect.gen(function* () {
         message: `${adapter.label} CLI was not found on this environment.`,
       });
     }
-    const port = yield* net.reserveLoopbackPort("127.0.0.1").pipe(
-      Effect.mapError(
-        (cause) =>
-          new EmbeddedIdeError({
-            adapter: adapter.id,
-            message: "Could not allocate a local port for the embedded IDE server.",
-            cause,
-          }),
-      ),
-    );
+    const preferredPort = PREFERRED_IDE_LOOPBACK_PORT[adapter.id];
+    const preferredFree = yield* net
+      .canListenOnHost(preferredPort, "127.0.0.1")
+      .pipe(Effect.orElseSucceed(() => false));
+    const port = preferredFree
+      ? preferredPort
+      : yield* net.reserveLoopbackPort("127.0.0.1").pipe(
+          Effect.mapError(
+            (cause) =>
+              new EmbeddedIdeError({
+                adapter: adapter.id,
+                message: "Could not allocate a local port for the embedded IDE server.",
+                cause,
+              }),
+          ),
+        );
     const token = yield* generateToken;
     const basePath = `${EMBEDDED_IDE_PROXY_PREFIX}/${adapter.id}`;
     const spec = adapter.buildSpawnSpec({
@@ -533,6 +545,7 @@ const make = Effect.gen(function* () {
           proxyPath: info.basePath,
           token: info.token,
           entryPath: query.length > 0 ? `${info.basePath}/?${query}` : `${info.basePath}/`,
+          port: info.port,
         };
       }),
     );

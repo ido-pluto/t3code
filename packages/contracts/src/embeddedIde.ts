@@ -40,6 +40,8 @@ export const EmbeddedIdeEnsureResponseSchema = Schema.Struct({
   token: Schema.String,
   /** Relative path under the environment's HTTP origin, including connection token and folder query. */
   entryPath: Schema.String,
+  /** Loopback port on the environment where the embedded IDE server listens (for desktop loopback tunneling). */
+  port: Schema.optionalKey(Schema.Number),
 });
 export type EmbeddedIdeEnsureResponse = typeof EmbeddedIdeEnsureResponseSchema.Type;
 
