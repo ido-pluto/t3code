@@ -11,6 +11,7 @@ import {
   EMBEDDED_IDE_ROUTE_PREFIX,
   EmbeddedIdeAdapterId,
   EmbeddedIdeEnsureRequestSchema,
+  IdeOpenFileRequestSchema,
 } from "@t3tools/contracts/embeddedIde";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
@@ -45,6 +46,7 @@ const IDE_PROXY_AUTH_TTL_MS = 12 * 60 * 60 * 1000;
 const ideProxyCookieName = (port: number): string => `${IDE_PROXY_AUTH_COOKIE_PREFIX}_${port}`;
 
 const decodeEnsureRequest = Schema.decodeUnknownOption(EmbeddedIdeEnsureRequestSchema);
+const decodeOpenFileRequest = Schema.decodeUnknownOption(IdeOpenFileRequestSchema);
 const decodeAdapterId = Schema.decodeUnknownOption(EmbeddedIdeAdapterId);
 const WebConfigJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 const decodeWebConfig = Schema.decodeUnknownOption(WebConfigJson);
@@ -614,6 +616,36 @@ const contextHandler = Effect.gen(function* () {
   return yield* HttpServerResponse.json(data);
 });
 
+const openFileHandler = Effect.gen(function* () {
+  yield* authenticateMediaRequest(AuthFilesystemReadScope);
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
+  const decoded = decodeOpenFileRequest(rawBody);
+  if (Option.isNone(decoded) || decoded.value.path.trim().length === 0) {
+    return yield* HttpServerResponse.json({ error: "Invalid file path." }, { status: 400 });
+  }
+  const { path: filePath, line, endLine, workspacePath, preserveFocus } = decoded.value;
+  const bridge = yield* IdeBridgeService.IdeBridgeService;
+  return yield* bridge
+    .sendCommand({
+      workspacePath,
+      command: "ide.openFile",
+      params: {
+        path: filePath,
+        ...(line !== undefined ? { line } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+        ...(preserveFocus !== undefined ? { preserveFocus } : {}),
+      },
+    })
+    .pipe(
+      Effect.flatMap(() => HttpServerResponse.json({ ok: true })),
+      Effect.catchTags({
+        IdeBridgeError: (error) =>
+          HttpServerResponse.json({ error: error.message, code: error.code }, { status: 503 }),
+      }),
+    );
+});
+
 const bridgeWsHandler = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const url = requestUrl(request);
@@ -676,6 +708,7 @@ export const routeLayer = Layer.mergeAll(
   HttpRouter.add("GET", `${EMBEDDED_IDE_ROUTE_PREFIX}/status`, statusHandler),
   HttpRouter.add("POST", `${EMBEDDED_IDE_ROUTE_PREFIX}/ensure`, ensureHandler),
   HttpRouter.add("GET", `${EMBEDDED_IDE_ROUTE_PREFIX}/context`, contextHandler),
+  HttpRouter.add("POST", `${EMBEDDED_IDE_ROUTE_PREFIX}/open-file`, openFileHandler),
   HttpRouter.add("GET", `${EMBEDDED_IDE_ROUTE_PREFIX}/fs-complete`, fsCompleteHandler),
   HttpRouter.add("GET", EMBEDDED_IDE_BRIDGE_WS_PATH, bridgeWsHandler),
   HttpRouter.add("*", EMBEDDED_IDE_PROXY_PREFIX, proxyHandler),

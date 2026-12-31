@@ -56,6 +56,7 @@ const COMMAND_TIMEOUT = "15 seconds";
 interface BridgeConnection {
   readonly id: string;
   workspacePath: string;
+  lastActivitySeq: number;
   readonly sendText: (payload: string) => Effect.Effect<void, Socket.SocketError>;
 }
 
@@ -101,18 +102,24 @@ const make = Effect.sync(() => {
     }
   >();
   let seq = 0;
+  let activitySeq = 0;
 
   const findConnection = (workspacePath?: string): BridgeConnection | null => {
     if (connections.size === 0) return null;
     if (workspacePath && workspacePath.trim().length > 0) {
       const target = normalizeWorkspaceKey(workspacePath.trim());
+      // Prefer the most recently active matching connection so reloaded/new browser tabs
+      // take precedence over orphaned VS Code extensionHost processes still in reconnection grace.
+      let best: BridgeConnection | null = null;
       for (const conn of connections.values()) {
         if (conn.workspacePath && normalizeWorkspaceKey(conn.workspacePath) === target) {
-          return conn;
+          if (best === null || conn.lastActivitySeq >= best.lastActivitySeq) {
+            best = conn;
+          }
         }
       }
       // Strict match: never fall back to an unrelated repository window.
-      return null;
+      return best;
     }
     if (connections.size === 1) {
       return [...connections.values()][0] ?? null;
@@ -126,13 +133,13 @@ const make = Effect.sync(() => {
         const connId = `ide-conn-${++seq}`;
         const writer = yield* socket.writer;
         const reader = yield* socket.reader;
-        const encoder = new TextEncoder();
         const decoder = new TextDecoder();
 
         const conn: BridgeConnection = {
           id: connId,
           workspacePath: "",
-          sendText: (payload) => writer.write(encoder.encode(payload)),
+          lastActivitySeq: ++activitySeq,
+          sendText: (payload) => writer.write(payload),
         };
         connections.set(connId, conn);
 
@@ -145,6 +152,7 @@ const make = Effect.sync(() => {
               const parsed = decodeInboundJson(text);
               if (Option.isNone(parsed)) continue;
               const msg = parsed.value;
+              conn.lastActivitySeq = ++activitySeq;
               if (msg.type === "hello") {
                 conn.workspacePath = msg.workspacePath;
               } else if (msg.type === "context") {

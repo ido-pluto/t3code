@@ -69,6 +69,15 @@ export const IdeContextResponseSchema = Schema.Struct({
 });
 export type IdeContextResponse = typeof IdeContextResponseSchema.Type;
 
+export const IdeOpenFileRequestSchema = Schema.Struct({
+  path: Schema.String,
+  line: Schema.optional(Schema.Number),
+  endLine: Schema.optional(Schema.Number),
+  workspacePath: Schema.optional(Schema.String),
+  preserveFocus: Schema.optional(Schema.Boolean),
+});
+export type IdeOpenFileRequest = typeof IdeOpenFileRequestSchema.Type;
+
 export const IdeDiagnosticItemSchema = Schema.Struct({
   file: Schema.String,
   line: Schema.Number,

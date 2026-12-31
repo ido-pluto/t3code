@@ -108,6 +108,8 @@ import { loneVideoFrame } from "@t3tools/client-runtime/lone-video-frame";
 import { linkPastedSecretReferences } from "@t3tools/client-runtime/secret-request";
 import { SavedSecretChip } from "./SavedSecretChip";
 import { UserMessageContextReferenceChip } from "./UserMessageContextChips";
+import { extractIdeContextFromPrompt } from "../ide/ideContextPrompt";
+import { UserMessageIdeContextChip } from "../ide/UserMessageIdeContextChip";
 import {
   LONE_IMAGE_MIN_SIDE_PX,
   LONE_VIDEO_LIMITS,
@@ -759,7 +761,11 @@ function UserTimelineRow({
     sender?.title?.trim();
   const senderLabel =
     senderTitle || gt({ context: "sender of a message from another agent" })`Agent`;
-  const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
+  const strippedIdePrompt = extractIdeContextFromPrompt(userMessage.text);
+  const resolvedContext = resolveUserMessageContext({
+    ...row.message,
+    text: strippedIdePrompt.text,
+  });
   const body = splitUserMessageFileQuotes(resolvedContext.text, resolvedContext.records);
   const annotationImages = new Map(
     resolvedContext.records.flatMap((candidate) => {
@@ -803,6 +809,7 @@ function UserTimelineRow({
   const mediaOnly =
     !folded &&
     userMessage.attribution !== "guest" &&
+    strippedIdePrompt.ideContext === null &&
     resolvedContext.text.trim() === "" &&
     userAudio.length === 0 &&
     unchippedFiles.length === 0 &&
@@ -833,6 +840,7 @@ function UserTimelineRow({
   const fileCardsOnly =
     !folded &&
     userMessage.attribution !== "guest" &&
+    strippedIdePrompt.ideContext === null &&
     otherUserFiles.length > 0 &&
     regularImages.length + userVideos.length + userAudio.length + unknownAttachments.length === 0 &&
     replaceComposerContextReferences(resolvedContext.text, (reference) =>
@@ -847,6 +855,7 @@ function UserTimelineRow({
   const audioOnly =
     !folded &&
     userMessage.attribution !== "guest" &&
+    strippedIdePrompt.ideContext === null &&
     userAudio.length > 0 &&
     regularImages.length + userVideos.length + otherUserFiles.length + unknownAttachments.length ===
       0 &&
@@ -1402,6 +1411,14 @@ function UserTimelineRow({
               ) : null}
               {fileCardsOnly || audioOnly ? null : (
                 <div onCopyCapture={onBodyCopyCapture}>
+                  {strippedIdePrompt.ideContext ? (
+                    <UserMessageIdeContextChip
+                      ideContext={strippedIdePrompt.ideContext}
+                      environmentId={ctx.activeThreadEnvironmentId}
+                      workspacePath={ctx.markdownCwd}
+                      resolvedTheme={ctx.resolvedTheme}
+                    />
+                  ) : null}
                   <CollapsibleUserMessageBody
                     text={body.text}
                     quotes={body.quotes}

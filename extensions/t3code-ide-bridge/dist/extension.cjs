@@ -19,6 +19,34 @@ let disposed = false;
 let reconnectDelayMs = 500;
 /** @type {Map<string, vscode.Terminal>} */
 const namedTerminals = new Map();
+/** @type {vscode.TextEditorDecorationType | null} */
+let revealHighlightDecoration = null;
+/** @type {NodeJS.Timeout | null} */
+let revealHighlightTimer = null;
+
+function flashRevealedRange(editor, range) {
+  if (revealHighlightTimer) {
+    clearTimeout(revealHighlightTimer);
+    revealHighlightTimer = null;
+  }
+  if (revealHighlightDecoration) {
+    revealHighlightDecoration.dispose();
+    revealHighlightDecoration = null;
+  }
+  const decoration = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    backgroundColor: new vscode.ThemeColor("editor.rangeHighlightBackground"),
+  });
+  revealHighlightDecoration = decoration;
+  editor.setDecorations(decoration, [range]);
+  revealHighlightTimer = setTimeout(() => {
+    revealHighlightTimer = null;
+    if (revealHighlightDecoration === decoration) {
+      revealHighlightDecoration = null;
+    }
+    decoration.dispose();
+  }, 1500);
+}
 
 function currentWorkspacePath() {
   const folder = vscode.workspace.workspaceFolders?.[0];
@@ -118,24 +146,25 @@ async function handleCommand(command, params) {
     case "ide.openFile": {
       const uri = resolveFileUri(String(params.path));
       const doc = await vscode.workspace.openTextDocument(uri);
+      let range = null;
+      if (typeof params.line === "number" && params.line >= 1) {
+        const maxLine = Math.max(0, doc.lineCount - 1);
+        const startLine = Math.min(maxLine, Math.max(0, Math.floor(params.line) - 1));
+        const endLine =
+          typeof params.endLine === "number" && params.endLine >= params.line
+            ? Math.min(maxLine, Math.max(startLine, Math.floor(params.endLine) - 1))
+            : startLine;
+        range = new vscode.Range(startLine, 0, endLine, doc.lineAt(endLine).text.length);
+      }
       const editor = await vscode.window.showTextDocument(doc, {
         preview: false,
         preserveFocus: Boolean(params.preserveFocus),
+        ...(range ? { selection: range } : {}),
       });
-      if (typeof params.line === "number" && params.line >= 1) {
-        const startLine = Math.max(0, Math.floor(params.line) - 1);
-        const endLine =
-          typeof params.endLine === "number" && params.endLine >= params.line
-            ? Math.max(startLine, Math.floor(params.endLine) - 1)
-            : startLine;
-        const range = new vscode.Range(
-          startLine,
-          0,
-          endLine,
-          doc.lineAt(Math.min(endLine, doc.lineCount - 1)).text.length,
-        );
+      if (range) {
         editor.selection = new vscode.Selection(range.start, range.end);
         editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+        flashRevealedRange(editor, range);
       }
       return { opened: uri.fsPath };
     }
@@ -273,7 +302,19 @@ function connect(bridgeUrl, bridgeToken) {
   socket.addEventListener("message", async (event) => {
     let msg;
     try {
-      msg = JSON.parse(String(event.data));
+      let raw = event.data;
+      if (typeof raw !== "string") {
+        if (raw && typeof raw.text === "function") {
+          raw = await raw.text();
+        } else if (raw instanceof ArrayBuffer) {
+          raw = new TextDecoder().decode(new Uint8Array(raw));
+        } else if (ArrayBuffer.isView(raw)) {
+          raw = new TextDecoder().decode(raw);
+        } else {
+          raw = String(raw);
+        }
+      }
+      msg = JSON.parse(raw);
     } catch {
       return;
     }
@@ -361,6 +402,14 @@ function deactivate() {
   disposed = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (contextTimer) clearTimeout(contextTimer);
+  if (revealHighlightTimer) {
+    clearTimeout(revealHighlightTimer);
+    revealHighlightTimer = null;
+  }
+  if (revealHighlightDecoration) {
+    revealHighlightDecoration.dispose();
+    revealHighlightDecoration = null;
+  }
   if (ws) {
     try {
       ws.close();

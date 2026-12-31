@@ -242,10 +242,13 @@ const make = Effect.gen(function* () {
             Effect.as(true),
             Effect.orElseSucceed(() => false),
           );
-          const hasExtractedEntry = yield* fs
-            .exists(path.join(bridgeTarget, "dist", "extension.cjs"))
-            .pipe(Effect.orElseSucceed(() => false));
-          if (isSymlink || !hasExtractedEntry) {
+          const bundledEntry = yield* fs
+            .readFileString(path.join(repoExtDir, "dist", "extension.cjs"))
+            .pipe(Effect.orElseSucceed(() => null));
+          const extractedEntry = yield* fs
+            .readFileString(path.join(bridgeTarget, "dist", "extension.cjs"))
+            .pipe(Effect.orElseSucceed(() => null));
+          if (isSymlink || extractedEntry === null || bundledEntry !== extractedEntry) {
             yield* fs.remove(bridgeTarget, { recursive: true, force: true }).pipe(Effect.ignore);
             yield* fs.copy(repoExtDir, bridgeTarget).pipe(Effect.ignore);
             extensionsChanged = true;

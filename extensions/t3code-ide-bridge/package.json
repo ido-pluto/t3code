@@ -9,7 +9,7 @@
   "publisher": "t3code",
   "main": "./dist/extension.cjs",
   "activationEvents": [
-    "onStartupFinished"
+    "*"
   ],
   "extensionKind": [
     "workspace"

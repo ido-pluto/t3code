@@ -189,3 +189,54 @@ export async function fetchIdeDirectorySuggestions(input: {
   }
   return [];
 }
+
+export type OpenFileInEmbeddedIdeResult = "ok" | "not_connected" | "failed";
+
+export async function openFileInEmbeddedIde(input: {
+  readonly environmentId: EnvironmentId;
+  readonly path: string;
+  readonly line?: number | null | undefined;
+  readonly endLine?: number | null | undefined;
+  readonly workspacePath?: string | null | undefined;
+  readonly preserveFocus?: boolean | undefined;
+}): Promise<OpenFileInEmbeddedIdeResult> {
+  const attempt = async (forceRefresh: boolean): Promise<Response | null> => {
+    const access = await resolveAccess(input.environmentId, { forceRefresh });
+    if (access === null) return null;
+    const url = new URL(`${access.httpBase}/open-file`);
+    for (const [key, value] of Object.entries(access.query)) {
+      url.searchParams.set(key, value);
+    }
+    return fetch(url.toString(), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: access.credentials ? "include" : "omit",
+      body: JSON.stringify({
+        path: input.path,
+        ...(typeof input.line === "number" && input.line >= 1 ? { line: input.line } : {}),
+        ...(typeof input.endLine === "number" && input.endLine >= 1
+          ? { endLine: input.endLine }
+          : {}),
+        ...(input.workspacePath ? { workspacePath: input.workspacePath } : {}),
+        ...(input.preserveFocus !== undefined ? { preserveFocus: input.preserveFocus } : {}),
+      }),
+    });
+  };
+
+  let response = await attempt(false);
+  if (response?.status === 401) {
+    response = await attempt(true);
+  }
+  if (!response) return "not_connected";
+  if (response.ok) return "ok";
+  const payload: unknown = await response.json().catch(() => null);
+  if (
+    payload !== null &&
+    typeof payload === "object" &&
+    "code" in payload &&
+    payload.code === "not_connected"
+  ) {
+    return "not_connected";
+  }
+  return "failed";
+}
