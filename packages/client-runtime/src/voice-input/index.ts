@@ -1,4 +1,9 @@
-export { reconcileLiveDictationWithFinal } from "./liveReconcile.ts";
+export {
+  computeLiveAppendDelta,
+  reconcileLiveDictationWithFinal,
+  reconcileMultiSegmentLiveDictation,
+  type LiveDictationSegmentInput,
+} from "./liveReconcile.ts";
 export {
   VoiceInputController,
   resolveVoiceInputState,

@@ -15,11 +15,11 @@ describe("resolveTinyAsrTarget", () => {
 });
 
 describe("createMonotonicTinyAsrStabilizer", () => {
-  it("locks words immediately once followed by a newer word and never rewrites on commit", () => {
+  it("locks words immediately into editable committed text and never rewrites on commit", () => {
     const stabilizer = createMonotonicTinyAsrStabilizer();
 
-    // First tick: "שלום," and "אני" already have a word after them -> lock immediately, while the
-    // trailing unfinished word "ככה." is held back!
+    // First tick: "שלום," and "אני" already have a word after them -> lock directly into editable
+    // `committed` text, while the trailing unfinished word "ככה." is held back.
     expect(
       stabilizer.apply(
         [
@@ -30,7 +30,7 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         ],
         0.8,
       ),
-    ).toEqual({ committed: "", tentative: "שלום, אני" });
+    ).toEqual({ committed: "שלום, אני", tentative: "" });
 
     // Second tick: "בודק" now has "עכשיו" after it -> appends smoothly without touching "שלום, אני".
     expect(
@@ -43,7 +43,7 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         ],
         1.2,
       ),
-    ).toEqual({ committed: "", tentative: "שלום, אני בודק" });
+    ).toEqual({ committed: "שלום, אני בודק", tentative: "" });
 
     // Mid-recording commit: preserves already-shown words ("שלום, אני בודק") and only appends the
     // unshown tail ("עכשיו.") so the sentence never jumps while still speaking.
@@ -78,5 +78,41 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         3.0,
       ),
     ).toEqual({ committed: "שלום, אני בודק עכשיו. וממשיך", tentative: "" });
+  });
+
+  it("never freezes when TinyASR slides or trims its open window shorter than locked words", () => {
+    const stabilizer = createMonotonicTinyAsrStabilizer();
+
+    expect(
+      stabilizer.apply(
+        [
+          {
+            type: "partial",
+            open: [
+              { text: "אני" },
+              { text: "עובד" },
+              { text: "על" },
+              { text: "המערכת" },
+              { text: "החדשה" },
+              { text: "שלי" },
+            ],
+          },
+        ],
+        1.0,
+      ),
+    ).toEqual({ committed: "אני עובד על המערכת החדשה", tentative: "" });
+
+    // TinyASR slides/trims `open` to 4 words (< 5 locked words), starting near the tail.
+    expect(
+      stabilizer.apply(
+        [
+          {
+            type: "partial",
+            open: [{ text: "המערכת" }, { text: "החדשה" }, { text: "ועכשיו" }, { text: "ממשיך" }],
+          },
+        ],
+        1.6,
+      ),
+    ).toEqual({ committed: "אני עובד על המערכת החדשה ועכשיו", tentative: "" });
   });
 });

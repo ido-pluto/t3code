@@ -268,6 +268,19 @@ const customToSpeechModel = (custom: SpeechModelStore.CustomSpeechModel): Speech
   supportsTranslation: custom.supportsTranslation,
 });
 
+/**
+ * Infers the primary target language for specialist fine-tuned models (e.g. `ivrit-ai` Hebrew
+ * Whisper fine-tunes whose official model card warns that auto-language detection is degraded).
+ */
+function inferModelPrimaryLanguage(definition: SpeechModel): string | undefined {
+  if (definition.languages.length === 1) return definition.languages[0];
+  const descriptor = `${definition.id} ${definition.name} ${definition.filename}`;
+  if (/\b(ivrit|hebrew)\b/iu.test(descriptor) && definition.languages.includes("he")) {
+    return "he";
+  }
+  return undefined;
+}
+
 const UNLOAD_MILLISECONDS: Record<Exclude<SpeechModelUnloadTimeout, "never">, number> = {
   immediately: 0,
   min_2: 2 * 60_000,
@@ -784,8 +797,10 @@ const make = Effect.gen(function* () {
     const { definition } = resolved;
     if (closing || downloading?.modelId === definition.id) return;
     if (!definition.supportsStreaming && tinyAsrPreview) {
+      const hintLanguage = inferModelPrimaryLanguage(definition);
       yield* tinyAsrPreview.prewarm(
         definition.languages.length === 1 ? definition.languages[0] : "auto",
+        hintLanguage,
       );
     }
     const modelPath = yield* installedModelPath(resolved);
@@ -869,7 +884,10 @@ const make = Effect.gen(function* () {
           if (pcm.length === 0) return "";
           activeTranscriptions += 1;
           return yield* Effect.gen(function* () {
-            const language = effectiveSpeechLanguage(definition, options.speechLanguage);
+            const rawLanguage = effectiveSpeechLanguage(definition, options.speechLanguage);
+            const modelPrimaryLanguage = inferModelPrimaryLanguage(definition);
+            const language =
+              rawLanguage === "auto" && modelPrimaryLanguage ? modelPrimaryLanguage : rawLanguage;
             const translateToEnglish =
               options.speechTranslateToEnglish &&
               definition.supportsTranslation &&
@@ -1029,7 +1047,10 @@ const make = Effect.gen(function* () {
     const resolved = yield* selectedModel(settings);
     const { definition } = resolved;
     if (downloading?.modelId === definition.id) return yield* new SpeechBusyError({ operation });
-    const language = effectiveSpeechLanguage(definition, options.speechLanguage);
+    const rawLanguage = effectiveSpeechLanguage(definition, options.speechLanguage);
+    const modelPrimaryLanguage = inferModelPrimaryLanguage(definition);
+    const language =
+      rawLanguage === "auto" && modelPrimaryLanguage ? modelPrimaryLanguage : rawLanguage;
     const customWords = normalizeSpeechCustomWords(options.speechCustomWords).terms;
     const recognitionWords = speechRecognitionWords(options.speechHints, customWords);
     let correct: (text: string) => string = (text) => text;
@@ -1053,8 +1074,10 @@ const make = Effect.gen(function* () {
       !willTranslateToEnglish &&
       tinyAsrPreview
     ) {
+      // Keep TinyASR in user-selected language (or auto with specialist hint) so bilingual users
+      // still get instant streaming while specialist models like ivrit-ai receive their forced token.
       tinyAsrSession = yield* tinyAsrPreview
-        .openSession(language)
+        .openSession(rawLanguage, modelPrimaryLanguage)
         .pipe(Effect.orElseSucceed(() => null));
     }
     const vadPath = yield* silenceModelPath(streamModel, options, streamModel.supportsStreaming);

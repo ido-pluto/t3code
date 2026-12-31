@@ -159,26 +159,27 @@ const decode = async (final) => {
         const result = await offlineSession.run(slice, options);
         const elapsed = performance.now() - startedAt;
         lastPreviewAt = performance.now();
-        lastPreviewMs = elapsed;
+        // Back off smoothly on slower hardware instead of permanently disabling live preview mid-speech.
+        lastPreviewMs = Math.min(elapsed, PREVIEW_SLOW_CUTOFF_MS);
         lastPreviewSamples = windowPcm.length;
-        if (elapsed > PREVIEW_SLOW_CUTOFF_MS) {
-          // Disable live preview for the rest of this recording so slow hardware never stalls Stop.
-          liveWindowedPreview = false;
-        }
         const rawTentative = String(result?.text ?? "")
           .trim()
           .replace(/\.\.\.+$/u, "")
           .trim();
-        // Monotonic fallback: keep already-shown words locked so text never jumps or disappears while speaking.
+        // Monotonic fallback: keep already-shown words locked into editable `committed` text so
+        // words never jump, freeze, or stay trapped in a non-editable widget while speaking.
         const prevWords = lastTentative ? lastTentative.split(/\s+/u) : [];
         const nextWords = rawTentative ? rawTentative.split(/\s+/u) : [];
         if (nextWords.length > prevWords.length) {
           const merged = [...prevWords, ...nextWords.slice(prevWords.length)].join(" ");
           if (merged !== lastTentative) {
             lastTentative = merged;
-            const committed = texts.join(" ").trim();
-            const tentative = committed.length > 0 && merged.length > 0 ? ` ${merged}` : merged;
-            preview = { committed, tentative };
+            const committedBase = texts.join(" ").trim();
+            const committed =
+              committedBase.length > 0 && merged.length > 0
+                ? `${committedBase} ${merged}`
+                : committedBase || merged;
+            preview = { committed, tentative: "" };
           }
         }
       } catch {

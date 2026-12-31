@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { reconcileLiveDictationWithFinal } from "./liveReconcile.ts";
+import {
+  computeLiveAppendDelta,
+  reconcileLiveDictationWithFinal,
+  reconcileMultiSegmentLiveDictation,
+} from "./liveReconcile.ts";
 
 describe("reconcileLiveDictationWithFinal", () => {
   it("returns the full final transcript when the user made no edits", () => {
@@ -70,5 +74,28 @@ describe("reconcileLiveDictationWithFinal", () => {
 
   it("returns empty string when final transcript is empty and user made no edits", () => {
     expect(reconcileLiveDictationWithFinal("um", "um", "")).toBe("");
+  });
+});
+
+describe("computeLiveAppendDelta", () => {
+  it("appends smoothly on exact prefix growth", () => {
+    expect(computeLiveAppendDelta("שלום אני", "שלום אני בודק עכשיו")).toBe(" בודק עכשיו");
+  });
+
+  it("extracts trailing new words even when an earlier word or punctuation was revised", () => {
+    expect(computeLiveAppendDelta("שלום אני בודק", "שלום, אני בודק את הקוד")).toBe(" את הקוד");
+  });
+});
+
+describe("reconcileMultiSegmentLiveDictation", () => {
+  it("reconciles dictated segments before and after a pasted code example independently", () => {
+    const result = reconcileMultiSegmentLiveDictation(
+      [
+        { injected: "תבדוק את הקוד הזה טעות", edited: "תבדוק את הקוד הזה" },
+        { injected: "למה זה לא עובד", edited: "למה זה לא עובד" },
+      ],
+      "תבדוק את הקוד הזה, טעות, למה זה לא עובד בכלל?",
+    );
+    expect(result).toEqual(["תבדוק את הקוד הזה,", "למה זה לא עובד בכלל?"]);
   });
 });

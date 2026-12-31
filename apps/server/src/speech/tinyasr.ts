@@ -205,8 +205,7 @@ function tailAfterLocked(
   // Prefer matching the last 1-3 words of `lockedWords` inside `finalWords` to survive word splits/merges.
   const maxAnchor = Math.min(3, lockedWords.length, finalWords.length);
   for (let anchorLen = maxAnchor; anchorLen >= 1; anchorLen -= 1) {
-    const startSearch = Math.max(0, lockedWords.length - anchorLen - 2);
-    for (let pos = finalWords.length - anchorLen; pos >= startSearch; pos -= 1) {
+    for (let pos = finalWords.length - anchorLen; pos >= 0; pos -= 1) {
       let matches = true;
       for (let i = 0; i < anchorLen; i += 1) {
         if (
@@ -225,11 +224,15 @@ function tailAfterLocked(
   return finalWords.length > lockedWords.length ? finalWords.slice(lockedWords.length) : [];
 }
 
-/** Locks each word once followed by a newer word or agreed across two ticks; never rewrites or duplicates shown words. */
+/**
+ * Locks each spoken word into editable `committed` text as soon as a newer word follows or it
+ * agrees across two consecutive ticks, never rewriting shown words and never freezing if TinyASR
+ * trims or slides its `open` window shorter than previously locked words.
+ */
 export function createMonotonicTinyAsrStabilizer() {
   const committedWords: string[] = [];
   let lockedOpenWords: string[] = [];
-  let previousOpenWords: string[] = [];
+  let pendingTrailingWord: string | null = null;
   let lastEmittedCommitted = "";
   let lastEmittedTentative = "";
 
@@ -245,7 +248,7 @@ export function createMonotonicTinyAsrStabilizer() {
             appendWithoutOverlap(committedWords, finalWords);
           }
           lockedOpenWords = [];
-          previousOpenWords = [];
+          pendingTrailingWord = null;
         } else if (event.type === "replace" && "words" in event) {
           const next = event.words.map((w) => w.text.trim()).filter(Boolean);
           if (lockedOpenWords.length > 0) {
@@ -253,38 +256,50 @@ export function createMonotonicTinyAsrStabilizer() {
           }
           appendWithoutOverlap(committedWords, tailAfterLocked(committedWords, next));
           lockedOpenWords = [];
-          previousOpenWords = [];
+          pendingTrailingWord = null;
         } else if (event.type === "partial" && "open" in event) {
           const currentWords = event.open.map((word) => word.text.trim()).filter(Boolean);
-          let startOffset = 0;
-          if (
-            lockedOpenWords.length === 0 &&
+          if (currentWords.length === 0) continue;
+
+          let unseen: ReadonlyArray<string>;
+          if (lockedOpenWords.length > 0) {
+            unseen = tailAfterLocked(lockedOpenWords, currentWords);
+          } else if (
             committedWords.length > 0 &&
-            currentWords.length > 0 &&
             normalizeWordKey(committedWords[committedWords.length - 1]!) ===
               normalizeWordKey(currentWords[0]!)
           ) {
-            startOffset = 1;
+            unseen = currentWords.slice(1);
+          } else {
+            unseen = currentWords;
           }
-          const trimmedCurrent = startOffset > 0 ? currentWords.slice(startOffset) : currentWords;
-          let index = lockedOpenWords.length;
-          while (index < trimmedCurrent.length) {
-            const hasFollower = index < trimmedCurrent.length - 1;
-            const agreedWithPrev =
-              index < previousOpenWords.length &&
-              normalizeWordKey(trimmedCurrent[index]!) ===
-                normalizeWordKey(previousOpenWords[index]!);
-            if (!hasFollower && !agreedWithPrev) break;
-            lockedOpenWords.push(trimmedCurrent[index]!);
-            index += 1;
+
+          if (unseen.length === 0) {
+            pendingTrailingWord = null;
+            continue;
           }
-          previousOpenWords = trimmedCurrent;
+
+          // Every word followed by another word in the same tick is immediately stable and locked.
+          for (let i = 0; i < unseen.length - 1; i += 1) {
+            lockedOpenWords.push(unseen[i]!);
+          }
+          const lastWord = unseen[unseen.length - 1]!;
+          if (
+            pendingTrailingWord !== null &&
+            normalizeWordKey(lastWord) === normalizeWordKey(pendingTrailingWord)
+          ) {
+            lockedOpenWords.push(lastWord);
+            pendingTrailingWord = null;
+          } else {
+            pendingTrailingWord = lastWord;
+          }
         }
       }
 
-      const committed = joinWords(committedWords);
-      const openText = joinWords(lockedOpenWords);
-      const tentative = committed.length > 0 && openText.length > 0 ? ` ${openText}` : openText;
+      // Emit ALL monotonically locked words as editable `committed` text so the user can select,
+      // edit, delete, or paste around them immediately while speaking (never locked in a ghost span).
+      const committed = joinWords([...committedWords, ...lockedOpenWords]);
+      const tentative = "";
       if (committed === lastEmittedCommitted && tentative === lastEmittedTentative) {
         return null;
       }
@@ -364,6 +379,7 @@ interface TinyAsrWasmExports {
 
 export interface TinyAsrPreviewSession {
   readonly push: (pcm: Float32Array) => SpeechStreamText | null;
+  readonly detectedLanguage: () => string | null;
   readonly dispose: () => void;
 }
 
@@ -371,10 +387,14 @@ export class TinyAsrPreviewService extends Context.Service<
   TinyAsrPreviewService,
   {
     /** Ensures WASM + model pack are downloading in the background (non-blocking). */
-    readonly prewarm: (language: string | undefined) => Effect.Effect<void>;
+    readonly prewarm: (
+      language: string | undefined,
+      hintLanguage?: string | undefined,
+    ) => Effect.Effect<void>;
     /** Opens a live streaming preview session if assets are ready; otherwise starts background download and returns null. */
     readonly openSession: (
       language: string | undefined,
+      hintLanguage?: string | undefined,
     ) => Effect.Effect<TinyAsrPreviewSession | null>;
     /** Frees loaded WASM instances when the speech runtime goes idle. */
     readonly release: Effect.Effect<void>;
@@ -464,8 +484,21 @@ const make = Effect.gen(function* () {
     return yield* Deferred.await(deferred);
   });
 
-  const startBackgroundDownloads = (language: string | undefined) => {
-    const target = resolveTinyAsrTarget(language) ?? lastAutoTarget;
+  const startBackgroundDownloads = Effect.fn("TinyAsrPreviewService.startBackgroundDownloads")((
+    language: string | undefined,
+    hintLanguage?: string | undefined,
+  ) => {
+    const explicitTarget = resolveTinyAsrTarget(language);
+    const hintTarget = resolveTinyAsrTarget(hintLanguage);
+    const packFiles = new Set<string>();
+    if (explicitTarget) {
+      packFiles.add(explicitTarget.file);
+    } else {
+      if (hintTarget) packFiles.add(hintTarget.file);
+      if (lastAutoTarget) packFiles.add(lastAutoTarget.file);
+      // Always ensure English pack is cached in auto mode so auto-detect never deadlocks with 0 packs.
+      packFiles.add("en-ru-uk.tzf.gz");
+    }
     const tasks: Array<Effect.Effect<boolean>> = [
       downloadAsset(WASM_FILE, [TINYASR_WASM_URL, TINYASR_WASM_FALLBACK_URL]),
       downloadAsset(SILERO_VAD_FILE, [`${TINYASR_HF_BASE}/${SILERO_VAD_FILE}`]),
@@ -473,14 +506,14 @@ const make = Effect.gen(function* () {
     if (!language || language === "auto") {
       tasks.push(downloadAsset(TINYLID_FILE, [`${TINYASR_HF_BASE}/${TINYLID_FILE}`]));
     }
-    if (target) {
-      tasks.push(downloadAsset(target.file, [`${TINYASR_HF_BASE}/${target.file}`]));
+    for (const packFile of packFiles) {
+      tasks.push(downloadAsset(packFile, [`${TINYASR_HF_BASE}/${packFile}`]));
     }
     return Effect.forEach(tasks, (task) => task.pipe(Effect.ignore), {
       concurrency: 3,
       discard: true,
     }).pipe(Effect.forkIn(scope), Effect.asVoid);
-  };
+  });
 
   const ensureWasmLoaded = Effect.fn("TinyAsrPreviewService.ensureWasmLoaded")(function* () {
     if (wasmExports && vadBytes) return true;
@@ -631,6 +664,9 @@ const make = Effect.gen(function* () {
         if (Option.isNone(decoded)) return null;
         return stabilizer.apply(decoded.value, totalSamples / 16_000);
       },
+      detectedLanguage() {
+        return lang;
+      },
       dispose() {
         if (!activePtr) return;
         const ptr = activePtr;
@@ -718,12 +754,32 @@ const make = Effect.gen(function* () {
   // language, hot-swap the session and replay the buffered audio seamlessly.
   const MAX_REPLAY_BUFFER_SAMPLES = 16_000 * 12; // Keep up to 12 s of audio for late language switch
   const RECHECK_SPEECH_THRESHOLDS = [11_200, 32_000, 56_000] as const; // 0.7s, 2.0s, 3.5s of real speech
+  const pendingPackLoads = new Set<string>();
 
-  const createAutoDetectSession = (): TinyAsrPreviewSession => {
+  const schedulePackDownloadAndLoad = (packFile: string): void => {
+    if (loadedModels.has(packFile) || pendingPackLoads.has(packFile)) return;
+    pendingPackLoads.add(packFile);
+    runFork(
+      downloadAsset(packFile, [`${TINYASR_HF_BASE}/${packFile}`]).pipe(
+        Effect.flatMap((ok) => (ok ? ensurePackLoaded(packFile) : Effect.succeed(null))),
+        Effect.ensuring(
+          Effect.sync(() => {
+            pendingPackLoads.delete(packFile);
+          }),
+        ),
+        Effect.ignore,
+      ),
+    );
+  };
+
+  const createAutoDetectSession = (hintTarget: TinyAsrTarget | null): TinyAsrPreviewSession => {
     const buffered: Float32Array[] = [];
     let bufferedSamples = 0;
     let delegate: TinyAsrPreviewSession | null = null;
     let activeTarget: TinyAsrTarget | null = null;
+    let desiredTarget: TinyAsrTarget | null = null;
+    let activeTargetConfidence = 0;
+    let emittedWordCount = 0;
     let nextCheckIndex = 0;
     let samplesSinceCheck = 0;
     let disposed = false;
@@ -738,12 +794,11 @@ const make = Effect.gen(function* () {
       return merged;
     };
 
-    const switchToTarget = (target: TinyAsrTarget): SpeechStreamText | null => {
+    const activateTarget = (target: TinyAsrTarget, confidence: number): SpeechStreamText | null => {
+      desiredTarget = target;
       const handle = loadedModels.get(target.file);
       if (handle === undefined) {
-        runFork(
-          downloadAsset(target.file, [`${TINYASR_HF_BASE}/${target.file}`]).pipe(Effect.ignore),
-        );
+        schedulePackDownloadAndLoad(target.file);
         return null;
       }
       delegate?.dispose();
@@ -755,11 +810,17 @@ const make = Effect.gen(function* () {
       }
       delegate = next;
       activeTarget = target;
+      activeTargetConfidence = confidence;
       lastAutoTarget = target;
       let latest: SpeechStreamText | null = null;
       for (const chunk of buffered) {
         const update = delegate.push(chunk);
         if (update) latest = update;
+      }
+      if (latest) {
+        emittedWordCount = latest.committed.trim()
+          ? latest.committed.trim().split(/\s+/u).length
+          : 0;
       }
       return latest;
     };
@@ -768,13 +829,27 @@ const make = Effect.gen(function* () {
       push(pcm: Float32Array): SpeechStreamText | null {
         if (disposed || pcm.length === 0) return null;
 
-        // Retain audio chunks until all language re-verification milestones have completed.
-        if (nextCheckIndex < RECHECK_SPEECH_THRESHOLDS.length) {
+        const keepReplayBuffer =
+          nextCheckIndex < RECHECK_SPEECH_THRESHOLDS.length || delegate === null;
+        if (keepReplayBuffer) {
           buffered.push(pcm.slice());
           bufferedSamples += pcm.length;
           while (bufferedSamples > MAX_REPLAY_BUFFER_SAMPLES && buffered.length > 1) {
             bufferedSamples -= buffered.shift()!.length;
           }
+        }
+
+        // If a previously requested language pack finished downloading/loading, hot-start immediately.
+        if (delegate === null && desiredTarget !== null && loadedModels.has(desiredTarget.file)) {
+          const started = activateTarget(desiredTarget, activeTargetConfidence || 0.7);
+          if (nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length && delegate !== null) {
+            buffered.length = 0;
+            bufferedSamples = 0;
+          }
+          if (started) return started;
+        }
+
+        if (nextCheckIndex < RECHECK_SPEECH_THRESHOLDS.length) {
           samplesSinceCheck += pcm.length;
 
           // Poll tinylid roughly every 0.5 s until all speech milestones pass.
@@ -782,47 +857,61 @@ const make = Effect.gen(function* () {
             samplesSinceCheck = 0;
             const merged = mergeBuffer();
             const candidatesCsv = loadedCandidateLanguages();
-            // First check among installed/loaded language packs (much higher accuracy on short clips),
-            // and also check unconstrained if confidence is low so missing packs can download in background.
-            const restricted = detectSpeechLanguage(merged, candidatesCsv);
+            const restricted =
+              candidatesCsv.length > 0
+                ? detectSpeechLanguage(merged, candidatesCsv)
+                : detectSpeechLanguage(merged, "");
             const milestone = RECHECK_SPEECH_THRESHOLDS[nextCheckIndex]!;
             if (restricted.speechSamples >= milestone) {
               nextCheckIndex += 1;
               let chosen = restricted.target;
               let chosenProb = restricted.prob;
-              if (chosenProb < 0.55) {
+              if (candidatesCsv.length > 0 && chosenProb < 0.6) {
                 const open = detectSpeechLanguage(merged, "");
-                if (open.target && open.prob > chosenProb + 0.15) {
+                if (open.target && open.prob > chosenProb + 0.12) {
                   chosen = open.target;
                   chosenProb = open.prob;
                 }
               }
-              const minProb = activeTarget === null ? 0.45 : 0.65;
-              if (
-                chosen &&
-                chosenProb >= minProb &&
+              const isDifferent =
+                chosen !== null &&
                 (activeTarget === null ||
                   activeTarget.file !== chosen.file ||
-                  activeTarget.lang !== chosen.lang)
-              ) {
-                const switched = switchToTarget(chosen);
-                if (nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length) {
+                  activeTarget.lang !== chosen.lang);
+
+              // Do not flip language mid-sentence once the active session is already confidently
+              // streaming words (prevents mixed Hebrew + English tech terms from resetting the stream).
+              const canSwitch =
+                activeTarget === null
+                  ? chosenProb >= 0.45
+                  : nextCheckIndex <= 2 &&
+                    emittedWordCount < 3 &&
+                    activeTargetConfidence < 0.7 &&
+                    chosenProb >= 0.8;
+
+              if (isDifferent && chosen && canSwitch) {
+                const switched = activateTarget(chosen, chosenProb);
+                if (nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length && delegate !== null) {
                   buffered.length = 0;
                   bufferedSamples = 0;
                 }
                 return switched;
               }
+              const fallbackTarget = hintTarget ?? lastAutoTarget;
               if (
                 activeTarget === null &&
+                desiredTarget === null &&
                 nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length &&
-                lastAutoTarget
+                fallbackTarget
               ) {
-                const fallback = switchToTarget(lastAutoTarget);
-                buffered.length = 0;
-                bufferedSamples = 0;
+                const fallback = activateTarget(fallbackTarget, 0.5);
+                if (delegate !== null) {
+                  buffered.length = 0;
+                  bufferedSamples = 0;
+                }
                 return fallback;
               }
-              if (nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length) {
+              if (nextCheckIndex >= RECHECK_SPEECH_THRESHOLDS.length && delegate !== null) {
                 buffered.length = 0;
                 bufferedSamples = 0;
               }
@@ -830,7 +919,15 @@ const make = Effect.gen(function* () {
           }
         }
 
-        return delegate ? delegate.push(pcm) : null;
+        if (!delegate) return null;
+        const update = delegate.push(pcm);
+        if (update?.committed.trim()) {
+          emittedWordCount = update.committed.trim().split(/\s+/u).length;
+        }
+        return update;
+      },
+      detectedLanguage() {
+        return activeTarget?.lang ?? desiredTarget?.lang ?? null;
       },
       dispose() {
         disposed = true;
@@ -839,6 +936,7 @@ const make = Effect.gen(function* () {
         delegate?.dispose();
         delegate = null;
         activeTarget = null;
+        desiredTarget = null;
       },
     };
   };
@@ -853,11 +951,11 @@ const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => release);
 
   return TinyAsrPreviewService.of({
-    prewarm: Effect.fn("TinyAsrPreviewService.prewarm")((language) =>
-      startBackgroundDownloads(language),
+    prewarm: Effect.fn("TinyAsrPreviewService.prewarm")((language, hintLanguage) =>
+      startBackgroundDownloads(language, hintLanguage),
     ),
-    openSession: Effect.fn("TinyAsrPreviewService.openSession")(function* (language) {
-      yield* startBackgroundDownloads(language);
+    openSession: Effect.fn("TinyAsrPreviewService.openSession")(function* (language, hintLanguage) {
+      yield* startBackgroundDownloads(language, hintLanguage);
       const wasmReady = yield* ensureWasmLoaded();
       if (!wasmReady) return null;
 
@@ -868,8 +966,12 @@ const make = Effect.gen(function* () {
         return createNativeSession(handle, explicitTarget.lang);
       }
 
+      const hintTarget = resolveTinyAsrTarget(hintLanguage);
       // Auto-detect mode: pre-load tinylid + any already-cached language pack on disk.
       const lidReady = yield* ensureLidLoaded();
+      if (hintTarget) {
+        yield* ensurePackLoaded(hintTarget.file);
+      }
       if (lastAutoTarget) {
         yield* ensurePackLoaded(lastAutoTarget.file);
       }
@@ -882,12 +984,15 @@ const make = Effect.gen(function* () {
           yield* ensurePackLoaded(entry);
         }
       }
-      if (lidReady && loadedModels.size > 0) {
-        return createAutoDetectSession();
+      // Open auto-detect whenever tinylid is ready (even before the first `.tzf.gz` finishes
+      // downloading) so detected packs hot-load immediately without deadlocking on 0 packs.
+      if (lidReady) {
+        return createAutoDetectSession(hintTarget);
       }
-      if (lastAutoTarget) {
-        const handle = loadedModels.get(lastAutoTarget.file);
-        if (handle !== undefined) return createNativeSession(handle, lastAutoTarget.lang);
+      const fallbackTarget = hintTarget ?? lastAutoTarget;
+      if (fallbackTarget) {
+        const handle = loadedModels.get(fallbackTarget.file);
+        if (handle !== undefined) return createNativeSession(handle, fallbackTarget.lang);
       }
       return null;
     }),

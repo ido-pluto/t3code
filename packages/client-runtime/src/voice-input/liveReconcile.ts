@@ -264,3 +264,133 @@ export function reconcileLiveDictationWithFinal(
 
   return output.join(" ").trim();
 }
+
+/**
+ * Computes the incremental suffix to append when `nextCommitted` arrives after `previousInjected`,
+ * handling both exact prefix growth and non-prefix revisions (punctuation / alias rewrites) so
+ * live streaming never freezes mid-sentence even after user edits.
+ */
+export function computeLiveAppendDelta(previousInjected: string, nextCommitted: string): string {
+  if (nextCommitted.length === 0 || nextCommitted === previousInjected) return "";
+  if (previousInjected.length === 0) return nextCommitted;
+  if (nextCommitted.startsWith(previousInjected)) {
+    return nextCommitted.slice(previousInjected.length);
+  }
+
+  const prevWords = tokenizeWords(previousInjected);
+  const nextWords = tokenizeWords(nextCommitted);
+  if (prevWords.length === 0) return nextCommitted;
+  if (nextWords.length === 0) return "";
+
+  // Anchor on the last 1-3 normalized words of `prevWords` inside `nextWords`.
+  const maxAnchor = Math.min(3, prevWords.length, nextWords.length);
+  for (let anchorLen = maxAnchor; anchorLen >= 1; anchorLen -= 1) {
+    const minSearchPos = Math.max(0, prevWords.length - anchorLen - 3);
+    for (let pos = nextWords.length - anchorLen; pos >= minSearchPos; pos -= 1) {
+      let matches = true;
+      for (let i = 0; i < anchorLen; i += 1) {
+        if (
+          normalizeWord(nextWords[pos + i]!) !==
+          normalizeWord(prevWords[prevWords.length - anchorLen + i]!)
+        ) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        const tail = nextWords.slice(pos + anchorLen);
+        return tail.length > 0 ? ` ${tail.join(" ")}` : "";
+      }
+    }
+  }
+
+  if (nextWords.length > prevWords.length) {
+    return ` ${nextWords.slice(prevWords.length).join(" ")}`;
+  }
+  return "";
+}
+
+export interface LiveDictationSegmentInput {
+  readonly injected: string;
+  readonly edited: string;
+}
+
+/**
+ * Reconciles multiple live-dictated segments (for example when the user dictated text, pasted a
+ * code snippet or pressed Enter, and continued dictating after it) against the single full-context
+ * `finalTranscript` while keeping everything between segments (pasted code, chips, newlines) intact.
+ */
+export function reconcileMultiSegmentLiveDictation(
+  segments: ReadonlyArray<LiveDictationSegmentInput>,
+  finalTranscript: string,
+): string[] {
+  if (segments.length === 0) return [];
+  if (segments.length === 1) {
+    const seg = segments[0]!;
+    return [reconcileLiveDictationWithFinal(seg.injected, seg.edited, finalTranscript)];
+  }
+
+  const theirsWords = tokenizeWords(finalTranscript);
+  const segWordCounts = segments.map((seg) => tokenizeWords(seg.injected).length);
+  const combinedBase = segments.flatMap((seg) => tokenizeWords(seg.injected));
+
+  if (combinedBase.length === 0 || theirsWords.length === 0) {
+    return segments.map((seg, idx) =>
+      idx === segments.length - 1 && combinedBase.length === 0
+        ? finalTranscript.trim()
+        : seg.edited.trim(),
+    );
+  }
+
+  // Guard quadratic DP on unusually huge recordings.
+  if (combinedBase.length * theirsWords.length > 2_000_000) {
+    return segments.map((seg) => seg.edited.trim());
+  }
+
+  const baseToTheirs = alignBaseToTheirs(combinedBase, theirsWords);
+  const results: string[] = [];
+  let baseCursor = 0;
+  let theirsStart = 0;
+
+  for (let s = 0; s < segments.length; s += 1) {
+    const seg = segments[s]!;
+    const count = segWordCounts[s]!;
+    const segBaseStart = baseCursor;
+    const segBaseEnd = baseCursor + count;
+    baseCursor = segBaseEnd;
+
+    let theirsEnd: number;
+    if (s === segments.length - 1) {
+      theirsEnd = theirsWords.length;
+    } else {
+      let lastMappedInSeg = -1;
+      for (let b = segBaseStart; b < segBaseEnd; b += 1) {
+        const mapped = baseToTheirs[b];
+        if (mapped != null && mapped > lastMappedInSeg) lastMappedInSeg = mapped;
+      }
+      let firstMappedAfterSeg = -1;
+      for (let b = segBaseEnd; b < combinedBase.length; b += 1) {
+        const mapped = baseToTheirs[b];
+        if (mapped != null) {
+          firstMappedAfterSeg = mapped;
+          break;
+        }
+      }
+      if (lastMappedInSeg >= theirsStart) {
+        theirsEnd =
+          firstMappedAfterSeg > lastMappedInSeg ? firstMappedAfterSeg : lastMappedInSeg + 1;
+      } else if (firstMappedAfterSeg >= theirsStart) {
+        theirsEnd = firstMappedAfterSeg;
+      } else {
+        const proportional = Math.round((segBaseEnd / combinedBase.length) * theirsWords.length);
+        theirsEnd = Math.max(theirsStart, Math.min(theirsWords.length, proportional));
+      }
+    }
+
+    const sliceFinal = theirsWords.slice(theirsStart, theirsEnd).join(" ");
+    results.push(reconcileLiveDictationWithFinal(seg.injected, seg.edited, sliceFinal));
+    theirsStart = theirsEnd;
+  }
+
+  return results;
+}
