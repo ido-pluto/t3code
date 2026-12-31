@@ -28,7 +28,7 @@ it("retains pre-roll, onset and offline/streaming tails without duplicating edge
     chunks.push(...audio.take(true));
     const retained = chunks.flatMap((chunk) => [...chunk]);
     expect(retained).toEqual([
-      ...pcm.subarray(6 * frame, (24 + (nativeStreaming ? 52 : 15)) * frame),
+      ...pcm.subarray(6 * frame, (24 + (nativeStreaming ? 52 : 30)) * frame),
     ]);
   }
 });
@@ -71,4 +71,33 @@ it("exposes uncommitted speech via preview() without mutating take() boundaries"
   const finalChunks = audio.take(true);
   expect(finalChunks.length).toBe(1);
   expect(finalChunks[0]!.length).toBeGreaterThanOrEqual(live.length);
+});
+
+it("advances previewStart across pauses without losing full-context take(true) audio", () => {
+  const audio = make({ filterSilence: true });
+  // 2s voiced (62 frames) + 1.5s silence (47 frames) + 1.5s voiced (47 frames)
+  const totalFrames = 156;
+  const pcm = frames(totalFrames);
+  for (let i = 0; i < 109; i++) {
+    audio.append(pcm.subarray(i * frame, (i + 1) * frame));
+    audio.score(i, [i < 62 ? 0.9 : 0]);
+  }
+  const beforePause = audio.previewState();
+  expect(beforePause.voicedFrames).toBe(62);
+  expect(audio.advancePreviewWindow(1200, 900, 18000)).toBe(true);
+  // Immediately after advancing across the pause, previewState has 0 new voiced frames.
+  expect(audio.previewState().voicedFrames).toBe(0);
+
+  for (let i = 109; i < totalFrames; i++) {
+    audio.append(pcm.subarray(i * frame, (i + 1) * frame));
+    audio.score(i, [0.9]);
+  }
+  const afterResume = audio.previewState();
+  expect(afterResume.voicedFrames).toBe(47);
+  // Stop still receives the full recording from start=0 (both utterances!).
+  const fullChunks = audio.take(true);
+  expect(fullChunks.length).toBe(1);
+  expect(fullChunks[0]!.length).toBeGreaterThan(
+    afterResume.pcm.length + beforePause.pcm.length / 2,
+  );
 });

@@ -7,6 +7,7 @@ export type SpeechModel = {
   readonly name: string;
   readonly description: string;
   readonly filename: string;
+  readonly url?: string;
   readonly size: number;
   readonly sha256: string;
   readonly languages: readonly string[];

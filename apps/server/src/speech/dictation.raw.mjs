@@ -16,18 +16,28 @@ let scored;
 let revision;
 let texts;
 let heardAudio;
-let lastPreviewSamples;
+let lastPreviewVoicedFrames;
 let lastPreviewAt;
 let lastPreviewMs;
+let lastPreviewRawText;
 let localAgreement;
-const PREVIEW_MIN_SAMPLES = 12_800; // 0.8 s of voiced speech (lets TinyLID lock language at 0.7 s first)
-const PREVIEW_MIN_DELTA_SAMPLES = 4_800; // 0.3 s of new voiced speech before re-decoding
-const PREVIEW_MAX_SAMPLES = 16_000 * 24; // Cap live preview window to 24 s
-const PREVIEW_MIN_INTERVAL_MS = 450;
-const PREVIEW_MAX_INTERVAL_MS = 2_500;
+const PREVIEW_MIN_VOICED_FRAMES = 10; // ~320 ms of actual speech (probs >= 0.5), ignores mic clicks
+const PREVIEW_MIN_DELTA_VOICED_FRAMES = 5; // ~160 ms of new real speech before re-decoding
+const PREVIEW_PAUSE_SEAL_MIN_VOICED_MS = 1_200; // Seal preview chunk after >=1.2 s of speech
+const PREVIEW_PAUSE_SEAL_MIN_SILENCE_MS = 900; // ...followed by >=0.9 s pause so resuming stays instant
+const PREVIEW_MAX_WINDOW_MS = 18_000; // Roll preview cursor cleanly before hitting long-decode drift
+const PREVIEW_MIN_INTERVAL_MS = 180;
+const PREVIEW_MAX_INTERVAL_MS = 2_000;
 const PREVIEW_SLOW_CUTOFF_MS = 2_000;
-const PAUSE_SEAL_MIN_WINDOW_MS = 7_500;
-const PAUSE_SEAL_MIN_SILENCE_MS = 700;
+const isLikelyPreviewHallucination = (text, voicedFrames) => {
+  const cleaned = text.trim();
+  if (!cleaned) return true;
+  const words = cleaned.split(/\s+/u).filter(Boolean);
+  const voicedSec = Math.max(0.25, (voicedFrames * 512) / 16_000);
+  // Real speech peaks around 4-5 words/sec; Whisper hallucinations on noise emit 15-30 words in <1s.
+  if (words.length >= 6 && words.length / voicedSec > 6.5) return true;
+  return false;
+};
 const warnVad = () =>
   console.warn(
     "Silero silence filtering unavailable; preserving raw recording and using bounded ASR chunks.",
@@ -78,9 +88,10 @@ const begin = async (message, live) => {
   texts = [];
   scored = revision = 0;
   heardAudio = false;
-  lastPreviewSamples = 0;
+  lastPreviewVoicedFrames = 0;
   lastPreviewAt = 0;
   lastPreviewMs = 0;
+  lastPreviewRawText = "";
   localAgreement = liveWindowedPreview
     ? createLocalAgreementStream({ tailContextWords: 3 })
     : undefined;
@@ -130,7 +141,8 @@ const decode = async (final) => {
     const prevCount = texts.length;
     await transcribe(pcm);
     committedUpdated = true;
-    lastPreviewSamples = 0;
+    lastPreviewVoicedFrames = 0;
+    lastPreviewRawText = "";
     const chunkText = texts.slice(prevCount).join(" ").trim();
     if (localAgreement) {
       const sealed = localAgreement.sealChunk(chunkText);
@@ -152,43 +164,49 @@ const decode = async (final) => {
       await sealOfflineChunk(pcm);
     }
   }
-  if (!final && liveWindowedPreview && !committedUpdated) {
-    // Seal completed phrases on a clean pause so the active audio window stays short (~130ms GPU).
-    const pauseChunk = audio.takeCompletedPause(
-      PAUSE_SEAL_MIN_WINDOW_MS,
-      PAUSE_SEAL_MIN_SILENCE_MS,
-    );
-    if (pauseChunk) {
-      heardAudio = true;
-      await sealOfflineChunk(pauseChunk);
-    }
-  }
   if (!final && liveWindowedPreview && !committedUpdated && localAgreement) {
-    const windowPcm = audio.preview();
+    // Advance only `previewStart` on clean pauses (or long windows) so resuming after silence
+    // continues seamlessly without freezing, while `start` stays at 0 for full-context Stop decode.
+    if (
+      lastPreviewRawText &&
+      audio.advancePreviewWindow(
+        PREVIEW_PAUSE_SEAL_MIN_VOICED_MS,
+        PREVIEW_PAUSE_SEAL_MIN_SILENCE_MS,
+        PREVIEW_MAX_WINDOW_MS,
+      )
+    ) {
+      const sealed = localAgreement.sealChunk(lastPreviewRawText);
+      lastPreviewRawText = "";
+      lastPreviewVoicedFrames = 0;
+      if (sealed) preview = sealed;
+    }
+
+    const state = audio.previewState();
     const now = performance.now();
     const interval = Math.max(
       PREVIEW_MIN_INTERVAL_MS,
-      Math.min(PREVIEW_MAX_INTERVAL_MS, Math.round(lastPreviewMs * 2)),
+      Math.min(PREVIEW_MAX_INTERVAL_MS, Math.round(lastPreviewMs * 1.4)),
     );
     if (
-      windowPcm.length >= PREVIEW_MIN_SAMPLES &&
-      windowPcm.length - lastPreviewSamples >= PREVIEW_MIN_DELTA_SAMPLES &&
+      state.pcm.length > 0 &&
+      state.voicedFrames >= PREVIEW_MIN_VOICED_FRAMES &&
+      state.voicedFrames - lastPreviewVoicedFrames >= PREVIEW_MIN_DELTA_VOICED_FRAMES &&
       now - lastPreviewAt >= interval
     ) {
-      const slice =
-        windowPcm.length > PREVIEW_MAX_SAMPLES
-          ? windowPcm.subarray(windowPcm.length - PREVIEW_MAX_SAMPLES)
-          : windowPcm;
       const startedAt = performance.now();
       try {
         offlineSession ??= model.createSession(threads);
-        const result = await offlineSession.run(slice, options);
+        const result = await offlineSession.run(state.pcm, options);
         const elapsed = performance.now() - startedAt;
         lastPreviewAt = performance.now();
         lastPreviewMs = Math.min(elapsed, PREVIEW_SLOW_CUTOFF_MS);
-        lastPreviewSamples = windowPcm.length;
-        const update = localAgreement.updateWindow(String(result?.text ?? ""));
-        if (update) preview = update;
+        lastPreviewVoicedFrames = state.voicedFrames;
+        const candidate = String(result?.text ?? "").trim();
+        if (!isLikelyPreviewHallucination(candidate, state.voicedFrames)) {
+          lastPreviewRawText = candidate;
+          const update = localAgreement.updateWindow(candidate);
+          if (update) preview = update;
+        }
       } catch {
         // Preview is best-effort: reset the offline session so the final pass starts clean.
         offlineSession?.dispose();
@@ -275,29 +293,18 @@ process.on("message", async (message) => {
         supportsLongForm: model.supports("long_form"),
         supportsTranslation: model.capabilities.supportsTranslate,
         supportsVocabulary: model.supports("vocabulary"),
+        supportsInitialPrompt: model.supports("initial_prompt"),
       });
     } else if (message.kind === "begin") {
       await begin(message, true);
       process.send({ type: "t3-speech-reply", ok: true });
     } else if (message.kind === "feed") {
-      if (message.language && options) {
-        options = { ...options, language: message.language };
-      }
       const preview = await feed(message.pcm);
       process.send({ type: "t3-speech-reply", ok: true, revision: ++revision, preview });
     } else if (message.kind === "finish") {
-      if (message.language && options) {
-        options = { ...options, language: message.language };
-      }
       await feed(undefined, true);
       if (nativeStreaming && heardAudio) await stream.finalize();
-      const text = nativeStreaming
-        ? heardAudio
-          ? stream.text.full
-          : ""
-        : localAgreement
-          ? localAgreement.fullText()
-          : texts.join(" ").trim();
+      const text = nativeStreaming ? (heardAudio ? stream.text.full : "") : texts.join(" ").trim();
       localAgreement?.reset();
       localAgreement = undefined;
       resetAsr();

@@ -10,7 +10,9 @@ export function createSpeechAudio(config: {
   const frame = config.frameSamples;
   const prefill = Math.ceil((450 * rate) / 1000 / frame);
   const onset = Math.ceil((60 * rate) / 1000 / frame);
-  const tail = Math.ceil(((config.nativeStreaming ? 1650 : 450) * rate) / 1000 / frame);
+  // Keep a generous 960ms offline tail so natural mid-sentence pauses (~1.4s with prefill) stay
+  // intact without hard-splicing fast consonants, while still trimming long silences and edges.
+  const tail = Math.ceil(((config.nativeStreaming ? 1650 : 960) * rate) / 1000 / frame);
   const eligible = !config.nativeStreaming && !config.longForm;
   // Preserve the existing output-limit headroom and bounded offline retries.
   const maximum = Math.min(
@@ -24,6 +26,7 @@ export function createSpeechAudio(config: {
   const keep: boolean[] = [];
   let length = 0;
   let start = 0;
+  let previewStart = 0;
   let streamAt = 0;
   let inSpeech = false;
   let onsetCount = 0;
@@ -148,48 +151,113 @@ export function createSpeechAudio(config: {
     },
     audio: () => raw(0, length),
     samples: () => length,
-    /** Uncommitted voiced speech in the open window (returns empty on pure silence to avoid Whisper hallucinations). */
+    /**
+     * Uncommitted voiced speech in the open live-preview window (`previewStart..samples`), plus
+     * exact count of high-confidence speech frames (`probs[f] >= 0.5`) so mouse clicks and
+     * prefill/tail silence padding never trigger phantom Whisper hallucinations.
+     */
     preview(): Float32Array {
-      const samples = Math.min(length, probs.length * frame);
-      if (config.nativeStreaming || samples <= start) return emptyPcm;
-      const firstFrame = Math.floor(start / frame);
-      const lastFrame = Math.floor((samples - 1) / frame);
-      let firstVoiced = -1;
-      let lastVoiced = -1;
-      for (let f = firstFrame; f <= lastFrame; f++) {
-        if (keep[f]) {
-          if (firstVoiced === -1) firstVoiced = f;
-          lastVoiced = f;
-        }
-      }
-      if (firstVoiced === -1) return emptyPcm;
-      const voicedStart = Math.max(start, firstVoiced * frame);
-      const voicedEnd = Math.min(samples, (lastVoiced + 1) * frame);
-      return read(voicedStart, voicedEnd);
+      return this.previewState().pcm;
     },
-    /** Seals the open window early when a clean pause occurs after sufficient speech, keeping live GPU decode fast. */
-    takeCompletedPause(minSpeechMs: number, minSilenceMs: number): Float32Array | null {
+    previewState(): {
+      readonly pcm: Float32Array;
+      readonly voicedFrames: number;
+      readonly trailingSilenceMs: number;
+      readonly windowMs: number;
+    } {
       const samples = Math.min(length, probs.length * frame);
-      if (config.nativeStreaming || !eligible || samples - start < (minSpeechMs * rate) / 1000) {
-        return null;
+      const base = Math.max(start, previewStart);
+      if (config.nativeStreaming || samples <= base) {
+        return { pcm: emptyPcm, voicedFrames: 0, trailingSilenceMs: 0, windowMs: 0 };
       }
-      const firstFrame = Math.floor(start / frame);
+      const firstFrame = Math.floor(base / frame);
       const lastFrame = Math.floor((samples - 1) / frame);
-      let lastVoicedFrame = -1;
+      let firstKept = -1;
+      let lastKept = -1;
+      let lastStrongVoiced = -1;
       let voicedFrames = 0;
       for (let f = firstFrame; f <= lastFrame; f++) {
-        if (keep[f]) {
+        if (probs[f]! >= 0.5) {
           voicedFrames += 1;
-          lastVoicedFrame = f;
+          lastStrongVoiced = f;
+        }
+        if (keep[f]) {
+          if (firstKept === -1) firstKept = f;
+          lastKept = f;
         }
       }
-      if (lastVoicedFrame === -1 || voicedFrames * frame < 1.5 * rate) return null;
-      const trailingSilenceSamples = samples - (lastVoicedFrame + 1) * frame;
-      if (trailingSilenceSamples < (minSilenceMs * rate) / 1000) return null;
-      const cut = Math.min(samples, Math.floor(((lastVoicedFrame + 1) * frame + samples) / 2));
-      const chunk = read(start, cut);
-      start = cut;
-      return chunk.length > 0 ? chunk : null;
+      if (firstKept === -1 || voicedFrames === 0) {
+        return { pcm: emptyPcm, voicedFrames: 0, trailingSilenceMs: 0, windowMs: 0 };
+      }
+      const voicedStart = Math.max(base, firstKept * frame);
+      // Cap trailing silence padding in live preview (~250ms past last strong speech) so Whisper
+      // does not see a full second of dead silence at the end of pauses.
+      const cappedEndFrame = Math.min(lastKept, lastStrongVoiced + 8);
+      const voicedEnd = Math.min(samples, (cappedEndFrame + 1) * frame);
+      const pcm = read(voicedStart, voicedEnd);
+      if (pcm.length === 0) {
+        return { pcm: emptyPcm, voicedFrames: 0, trailingSilenceMs: 0, windowMs: 0 };
+      }
+      let energy = 0;
+      for (let i = 0; i < pcm.length; i += 4) {
+        const s = pcm[i]!;
+        energy += s * s;
+      }
+      const rms = Math.sqrt(energy / Math.max(1, Math.ceil(pcm.length / 4)));
+      if (rms < 0.0025) {
+        return { pcm: emptyPcm, voicedFrames: 0, trailingSilenceMs: 0, windowMs: 0 };
+      }
+      const trailingSilenceMs =
+        lastStrongVoiced >= 0
+          ? Math.max(0, ((samples - (lastStrongVoiced + 1) * frame) * 1000) / rate)
+          : 0;
+      return {
+        pcm,
+        voicedFrames,
+        trailingSilenceMs,
+        windowMs: ((samples - base) * 1000) / rate,
+      };
+    },
+    /**
+     * Advances ONLY the live-preview window cursor (`previewStart`) across a clean pause (or when
+     * the live preview window grows long), leaving `start` intact so Stop still decodes the full
+     * recording with complete context.
+     */
+    advancePreviewWindow(minVoicedMs: number, minSilenceMs: number, maxWindowMs: number): boolean {
+      const samples = Math.min(length, probs.length * frame);
+      const base = Math.max(start, previewStart);
+      if (config.nativeStreaming || samples <= base) return false;
+      const firstFrame = Math.floor(base / frame);
+      const lastFrame = Math.floor((samples - 1) / frame);
+      let voicedFrames = 0;
+      let lastStrongVoiced = -1;
+      for (let f = firstFrame; f <= lastFrame; f++) {
+        if (probs[f]! >= 0.5) {
+          voicedFrames += 1;
+          lastStrongVoiced = f;
+        }
+      }
+      if (lastStrongVoiced === -1) return false;
+      const voicedMs = (voicedFrames * frame * 1000) / rate;
+      const trailingSilenceMs = Math.max(
+        0,
+        ((samples - (lastStrongVoiced + 1) * frame) * 1000) / rate,
+      );
+      const windowMs = ((samples - base) * 1000) / rate;
+      if (voicedMs >= minVoicedMs && trailingSilenceMs >= minSilenceMs) {
+        const cut = Math.min(samples, Math.floor(((lastStrongVoiced + 1) * frame + samples) / 2));
+        if (cut > base) {
+          previewStart = cut;
+          return true;
+        }
+      }
+      if (windowMs >= maxWindowMs) {
+        if (samples > base) {
+          previewStart = samples;
+          return true;
+        }
+      }
+      return false;
     },
     take(final = false): Float32Array[] {
       const samples = Math.min(length, probs.length * frame);

@@ -152,7 +152,7 @@ export function reconcileLiveDictationWithFinal(
   if (baseWords.length === 0) return finalTranscript.trim();
 
   // Fast path: user made no edits to the live dictated text (also ensures empty VAD/Whisper
-  // finals do not commit TinyASR hallucinations).
+  // finals do not commit live preview hallucinations).
   if (
     baseWords.length === oursWords.length &&
     baseWords.every((word, idx) => word === oursWords[idx])

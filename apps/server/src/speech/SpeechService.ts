@@ -27,6 +27,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
+import { buildWhisperInitialPrompt } from "./whisperPrompt.ts";
 import {
   makeSpeechTextCorrector,
   normalizeSpeechCustomWords,
@@ -41,12 +42,15 @@ import {
   SPEECH_MODELS,
   type SpeechModel,
 } from "./model.ts";
-import { listNativeSpeechGpuDevices, loadNativeSpeechModel } from "./native.ts";
+import {
+  listNativeSpeechGpuDevices,
+  loadNativeSpeechModel,
+  type NativeSpeechOptions,
+} from "./native.ts";
 import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
 import { isSpeechPlatformSupported } from "./platform.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
-import * as TinyAsrPreview from "./tinyasr.ts";
 
 const PREPARED_MODEL_IDLE_MS = 5 * 60_000;
 
@@ -281,6 +285,41 @@ function inferModelPrimaryLanguage(definition: SpeechModel): string | undefined 
   return undefined;
 }
 
+function buildNativeSpeechOptions(input: {
+  readonly inference: LoadedModel;
+  readonly language: string;
+  readonly translateToEnglish: boolean;
+  readonly recognitionWords: ReadonlyArray<string>;
+  readonly vocabulary?: ReadonlyArray<string>;
+}): NativeSpeechOptions {
+  const hint = nativeSpeechLanguage(input.inference.languages, input.language);
+  const isWhisper = input.inference.supportsInitialPrompt === true;
+  const initialPrompt =
+    isWhisper && !input.translateToEnglish
+      ? buildWhisperInitialPrompt(hint, input.recognitionWords)
+      : undefined;
+  return {
+    timestamps: isWhisper ? "auto" : "none",
+    ...(hint ? { language: hint } : {}),
+    ...(input.translateToEnglish ? { task: "translate", targetLanguage: "en" } : {}),
+    ...(isWhisper
+      ? {
+          family: {
+            kind: "whisper",
+            ...(initialPrompt ? { initialPrompt } : {}),
+            noSpeechThold: 0.45,
+            logprobThold: -1.1,
+            compressionRatioThold: 2.0,
+            temperature: 0,
+            temperatureInc: 0,
+          },
+        }
+      : input.vocabulary && input.vocabulary.length > 0
+        ? { vocabulary: input.vocabulary }
+        : {}),
+  };
+}
+
 const UNLOAD_MILLISECONDS: Record<Exclude<SpeechModelUnloadTimeout, "never">, number> = {
   immediately: 0,
   min_2: 2 * 60_000,
@@ -296,9 +335,6 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const store = yield* SpeechModelStore.SpeechModelStore;
   const cleanupTagger = yield* SpeechCleanupTagger.SpeechCleanupTagger;
-  const tinyAsrPreview = Option.getOrUndefined(
-    yield* Effect.serviceOption(TinyAsrPreview.TinyAsrPreviewService),
-  );
   const nativeRuntime = yield* NativeSpeechRuntime;
   const decodeVoice = yield* makeVoiceDecoder;
   const scope = yield* Effect.scope;
@@ -382,10 +418,7 @@ const make = Effect.gen(function* () {
       clearUnloadTimer();
       lifetime.abort();
       await disposeModel();
-    }).pipe(
-      Effect.andThen(cleanupTagger.release),
-      Effect.andThen(tinyAsrPreview ? tinyAsrPreview.release : Effect.void),
-    ),
+    }).pipe(Effect.andThen(cleanupTagger.release)),
   );
 
   yield* Stream.fromQueue(unloadRequests).pipe(
@@ -402,7 +435,6 @@ const make = Effect.gen(function* () {
               }
               yield* Effect.promise(() => disposeModel().catch(() => undefined)).pipe(
                 Effect.andThen(cleanupTagger.release),
-                Effect.andThen(tinyAsrPreview ? tinyAsrPreview.release : Effect.void),
                 Effect.uninterruptible,
               );
             }),
@@ -796,13 +828,6 @@ const make = Effect.gen(function* () {
     const resolved = yield* selectedModel(settings);
     const { definition } = resolved;
     if (closing || downloading?.modelId === definition.id) return;
-    if (!definition.supportsStreaming && tinyAsrPreview) {
-      const hintLanguage = inferModelPrimaryLanguage(definition);
-      yield* tinyAsrPreview.prewarm(
-        definition.languages.length === 1 ? definition.languages[0] : "auto",
-        hintLanguage,
-      );
-    }
     const modelPath = yield* installedModelPath(resolved);
     const vadPath = yield* store.installedPath(SILERO_VAD);
     // The load and its deadline run in the service scope: a client that leaves must not abort a
@@ -914,19 +939,15 @@ const make = Effect.gen(function* () {
                 try: (signal) => {
                   // Interruption kills the isolated process; the next request reloads the model.
                   signal.addEventListener("abort", () => dropModel(inference), { once: true });
-                  const hint = nativeSpeechLanguage(inference.languages, language);
                   return inference.transcribe(
                     pcm,
-                    {
-                      timestamps: "none",
-                      ...(hint ? { language: hint } : {}),
-                      ...(translateToEnglish
-                        ? { task: "translate" as const, targetLanguage: "en" as const }
-                        : {}),
-                      ...(vocabularyFor(inference).length > 0
-                        ? { vocabulary: recognitionWords }
-                        : {}),
-                    },
+                    buildNativeSpeechOptions({
+                      inference,
+                      language,
+                      translateToEnglish,
+                      recognitionWords,
+                      vocabulary: vocabularyFor(inference),
+                    }),
                     options.speechSilenceFiltering,
                     vadPath,
                   );
@@ -997,8 +1018,6 @@ const make = Effect.gen(function* () {
     let closed = false;
     let started = false;
     let loaded: LoadedModel | undefined;
-    let tinyAsrSession: TinyAsrPreview.TinyAsrPreviewSession | null = null;
-    let tinyLidDetector: TinyAsrPreview.TinyAsrLanguageDetector | null = null;
     yield* Effect.acquireRelease(
       Effect.suspend(() => {
         if (closing || activeOperation) return Effect.fail(new SpeechBusyError({ operation }));
@@ -1018,15 +1037,6 @@ const make = Effect.gen(function* () {
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         closed = true;
-        yield* Effect.try({
-          try: () => {
-            tinyAsrSession?.dispose();
-            tinyLidDetector?.dispose();
-          },
-          catch: () => undefined,
-        }).pipe(Effect.ignore);
-        tinyAsrSession = null;
-        tinyLidDetector = null;
         if (!finished) {
           const dispose = Effect.promise(async () => {
             controller.abort();
@@ -1063,37 +1073,6 @@ const make = Effect.gen(function* () {
       loadModel(modelPath, definition, signal, settings.speechAcceleration, installedVadPath),
     );
     loaded = streamModel;
-    const willTranslateToEnglish =
-      options.speechTranslateToEnglish &&
-      !streamModel.supportsStreaming &&
-      definition.supportsTranslation &&
-      streamModel.supportsTranslation &&
-      rawLanguage !== "en";
-    const isGpuAccelerated =
-      typeof streamModel.backend === "string" &&
-      streamModel.backend.length > 0 &&
-      !/^(cpu|unknown)$/i.test(streamModel.backend);
-    if (
-      wire.partialText &&
-      !streamModel.supportsStreaming &&
-      !willTranslateToEnglish &&
-      tinyAsrPreview
-    ) {
-      if (isGpuAccelerated) {
-        // GPU-accelerated models (e.g. Metal on Apple Silicon) run LocalAgreement-2 streaming
-        // directly on the primary model (~130ms) with a 3-word revisable context tail; use
-        // TinyLID only when auto-detecting language so there is zero 2-model mismatch.
-        if (rawLanguage === "auto") {
-          tinyLidDetector = yield* tinyAsrPreview
-            .openLanguageDetector(modelPrimaryLanguage)
-            .pipe(Effect.orElseSucceed(() => null));
-        }
-      } else {
-        tinyAsrSession = yield* tinyAsrPreview
-          .openSession(rawLanguage, modelPrimaryLanguage)
-          .pipe(Effect.orElseSucceed(() => null));
-      }
-    }
     const vadPath = yield* silenceModelPath(streamModel, options, streamModel.supportsStreaming);
     let translateToEnglish = false;
     // Native streaming decoders ignore vocabulary, so a stream with dictionary terms decodes
@@ -1104,18 +1083,7 @@ const make = Effect.gen(function* () {
     const finalVadPath = finalPass()
       ? yield* silenceModelPath(streamModel, options, false)
       : undefined;
-    let nativeOptions: Parameters<LoadedModel["begin"]>[0] = { timestamps: "none" };
-    let detectedStreamLanguage: string | undefined;
-    const resolveAutoDetectedHint = (fallbackToModelPrimary: boolean): string | undefined => {
-      if (rawLanguage !== "auto") return undefined;
-      const candidate =
-        detectedStreamLanguage ??
-        tinyLidDetector?.detectedLanguage() ??
-        tinyAsrSession?.detectedLanguage() ??
-        (fallbackToModelPrimary ? modelPrimaryLanguage : undefined);
-      if (!candidate) return undefined;
-      return nativeSpeechLanguage(streamModel.languages, candidate);
-    };
+    let nativeOptions: NativeSpeechOptions = { timestamps: "none" };
     const beginStream = async () => {
       translateToEnglish =
         options.speechTranslateToEnglish &&
@@ -1127,22 +1095,17 @@ const make = Effect.gen(function* () {
         streamModel.supportsVocabulary && !translateToEnglish && recognitionWords.length
           ? recognitionWords
           : undefined;
-      // When TinyLID is running in auto mode, keep initial language unset until TinyLID identifies
-      // the spoken language (or fall back to the model's specialist language when TinyLID is absent).
-      const hasLiveLid = tinyLidDetector !== null || tinyAsrSession !== null;
-      const initialLanguage =
-        rawLanguage === "auto" && !hasLiveLid && modelPrimaryLanguage
-          ? modelPrimaryLanguage
-          : rawLanguage;
-      const hint = nativeSpeechLanguage(streamModel.languages, initialLanguage);
-      nativeOptions = {
-        timestamps: "none",
-        ...(hint ? { language: hint } : {}),
-        ...(translateToEnglish ? { task: "translate", targetLanguage: "en" } : {}),
+      const language =
+        rawLanguage === "auto" && modelPrimaryLanguage ? modelPrimaryLanguage : rawLanguage;
+      nativeOptions = buildNativeSpeechOptions({
+        inference: streamModel,
+        language,
+        translateToEnglish,
+        recognitionWords,
         ...(vocabulary ? { vocabulary } : {}),
-      };
-      // When TinyASR is not handling live preview, the GPU backend model streams via LocalAgreement-2.
-      const livePreview = wire.partialText && !streamModel.supportsStreaming && !tinyAsrSession;
+      });
+      // Offline GPU models stream live previews via LocalAgreement-2 in the native worker.
+      const livePreview = wire.partialText && !streamModel.supportsStreaming;
       await streamModel.begin(nativeOptions, options.speechSilenceFiltering, vadPath, livePreview);
       correct = makeSpeechTextCorrector(vocabulary ? [] : customWords, options.speechCustomWords);
       started = true;
@@ -1206,34 +1169,9 @@ const make = Effect.gen(function* () {
             });
           const pcm = decodeSpeechPcm(bytes, wire.audioEncoding);
           if (finalPass() || shouldRetainForRetry()) received.push(pcm);
-          if (tinyLidDetector) {
-            try {
-              const detected = tinyLidDetector.push(pcm);
-              if (detected) detectedStreamLanguage = detected;
-            } catch {
-              try {
-                tinyLidDetector.dispose();
-              } catch {}
-              tinyLidDetector = null;
-            }
-          }
-          let tinyPreview: ReturnType<TinyAsrPreview.TinyAsrPreviewSession["push"]> = null;
-          if (tinyAsrSession) {
-            try {
-              tinyPreview = tinyAsrSession.push(pcm);
-              const detected = tinyAsrSession.detectedLanguage();
-              if (detected) detectedStreamLanguage = detected;
-            } catch {
-              try {
-                tinyAsrSession.dispose();
-              } catch {}
-              tinyAsrSession = null;
-            }
-          }
-          const detectedHint = resolveAutoDetectedHint(false);
           let update: Awaited<ReturnType<LoadedModel["feed"]>> | undefined;
           try {
-            update = await streamModel.feed(pcm, detectedHint);
+            update = await streamModel.feed(pcm);
           } catch (cause) {
             update = await recoverOnCpu(cause);
             revisionBase += lastNativeRevision;
@@ -1242,7 +1180,7 @@ const make = Effect.gen(function* () {
             lastCorrectedCommitted = "";
           }
           if (update) lastNativeRevision = update.revision;
-          const previewText = tinyAsrSession ? tinyPreview : (update?.text ?? null);
+          const previewText = update?.text ?? null;
           if (wire.partialText && previewText) {
             if (previewText.committed !== lastRawCommitted) {
               lastRawCommitted = previewText.committed;
@@ -1261,22 +1199,12 @@ const make = Effect.gen(function* () {
           };
         }),
       finish: run(async () => {
-        const finalDetected =
-          tinyLidDetector?.detectedLanguage() ?? tinyAsrSession?.detectedLanguage();
-        if (finalDetected) detectedStreamLanguage = finalDetected;
-        try {
-          tinyAsrSession?.dispose();
-          tinyLidDetector?.dispose();
-        } catch {}
-        tinyAsrSession = null;
-        tinyLidDetector = null;
-        const finishLanguageHint = resolveAutoDetectedHint(true);
         let text: string;
         try {
-          text = await streamModel.finish(finishLanguageHint).catch(async (cause: unknown) => {
+          text = await streamModel.finish().catch(async (cause: unknown) => {
             await recoverOnCpu(cause);
             if (closed || signal.aborted) throw cause;
-            return streamModel.finish(finishLanguageHint);
+            return streamModel.finish();
           });
         } catch (cause) {
           started = false;
@@ -1292,12 +1220,8 @@ const make = Effect.gen(function* () {
             offset += chunk.length;
           }
           const inference = streamModel;
-          const finalOptions =
-            finishLanguageHint && !nativeOptions.language
-              ? { ...nativeOptions, language: finishLanguageHint }
-              : nativeOptions;
           text = await inference
-            .transcribe(recording, finalOptions, options.speechSilenceFiltering, finalVadPath)
+            .transcribe(recording, nativeOptions, options.speechSilenceFiltering, finalVadPath)
             .then(
               (result) => result.text || text,
               () => {
@@ -1314,7 +1238,7 @@ const make = Effect.gen(function* () {
           const finalLanguage = translateToEnglish
             ? "en"
             : rawLanguage === "auto"
-              ? (detectedStreamLanguage ?? modelPrimaryLanguage)
+              ? modelPrimaryLanguage
               : rawLanguage;
           return finalizeTranscript(text, options, finalLanguage, definition.id, customWords);
         }),
@@ -1331,7 +1255,6 @@ const make = Effect.gen(function* () {
         "model unload",
         requireSupported.pipe(
           Effect.andThen(attempt("model unload", unloadModel)),
-          Effect.andThen(tinyAsrPreview ? tinyAsrPreview.release : Effect.void),
           Effect.uninterruptible,
         ),
         () => false,

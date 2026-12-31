@@ -21,6 +21,7 @@ type Reply = {
   readonly supportsLongForm?: boolean;
   readonly supportsTranslation?: boolean;
   readonly supportsVocabulary?: boolean;
+  readonly supportsInitialPrompt?: boolean;
   readonly backend?: string;
   readonly languages?: unknown;
   readonly revision?: number;
@@ -121,7 +122,7 @@ export async function loadNativeSpeechModel(
   moduleUrl?: string,
   acceleration = "auto",
   vadPath?: string,
-) {
+): Promise<LoadedNativeSpeechModel> {
   try {
     return await loadNativeSpeechModelOnce(path, signal, moduleUrl, acceleration, vadPath);
   } catch (error) {
@@ -136,7 +137,7 @@ async function loadNativeSpeechModelOnce(
   moduleUrl?: string,
   acceleration = "auto",
   vadPath?: string,
-) {
+): Promise<LoadedNativeSpeechModel> {
   signal.throwIfAborted();
   const child = NodeChildProcess.spawn(process.execPath, speechWorkerArgs("model"), {
     stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -232,6 +233,7 @@ async function loadNativeSpeechModelOnce(
     supportsLongForm: loaded.supportsLongForm === true,
     supportsTranslation: loaded.supportsTranslation === true,
     supportsVocabulary: loaded.supportsVocabulary === true,
+    supportsInitialPrompt: loaded.supportsInitialPrompt === true,
     begin: async (
       options: NativeSpeechOptions,
       filterSilence: boolean,
@@ -240,14 +242,14 @@ async function loadNativeSpeechModelOnce(
     ) => {
       await send({ kind: "begin", options, filterSilence, vadPath, livePreview });
     },
-    feed: async (pcm: Float32Array, language?: string) => {
-      const reply = await send({ kind: "feed", pcm, ...(language ? { language } : {}) });
+    feed: async (pcm: Float32Array) => {
+      const reply = await send({ kind: "feed", pcm });
       if (typeof reply.revision !== "number" || reply.preview === undefined)
         throw new Error("Invalid speech stream response.");
       return { revision: reply.revision, text: reply.preview };
     },
-    finish: async (language?: string) => {
-      const reply = await send({ kind: "finish", ...(language ? { language } : {}) });
+    finish: async () => {
+      const reply = await send({ kind: "finish" });
       if (typeof reply.text !== "string") throw new Error("Invalid speech stream response.");
       return reply.text;
     },
@@ -285,10 +287,47 @@ async function loadNativeSpeechModelOnce(
   };
 }
 
-type NativeSpeechOptions = {
-  readonly timestamps: "none";
+export type NativeSpeechOptions = {
+  readonly timestamps: "none" | "auto" | "segment";
   readonly task?: "translate";
   readonly targetLanguage?: "en";
   readonly language?: string;
   readonly vocabulary?: readonly string[];
+  readonly family?: {
+    readonly kind: "whisper";
+    readonly initialPrompt?: string;
+    readonly noSpeechThold?: number;
+    readonly logprobThold?: number;
+    readonly compressionRatioThold?: number;
+    readonly temperature?: number;
+    readonly temperatureInc?: number;
+  };
+};
+
+export type LoadedNativeSpeechModel = {
+  readonly backend: string;
+  readonly languages: string[];
+  readonly supportsStreaming: boolean;
+  readonly supportsLongForm: boolean;
+  readonly supportsTranslation: boolean;
+  readonly supportsVocabulary: boolean;
+  readonly supportsInitialPrompt?: boolean;
+  readonly begin: (
+    options: NativeSpeechOptions,
+    filterSilence: boolean,
+    vadPath?: string,
+    livePreview?: boolean,
+  ) => Promise<void>;
+  readonly feed: (
+    pcm: Float32Array,
+  ) => Promise<{ readonly revision: number; readonly text: SpeechStreamText | null }>;
+  readonly finish: () => Promise<string>;
+  readonly reset: () => Promise<void>;
+  readonly transcribe: (
+    pcm: Float32Array,
+    options: NativeSpeechOptions,
+    filterSilence: boolean,
+    vadPath?: string,
+  ) => Promise<{ readonly text: string }>;
+  readonly dispose: () => Promise<void>;
 };
