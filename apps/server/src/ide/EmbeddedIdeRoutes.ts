@@ -197,11 +197,7 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "set-cookie",
 ]);
 
-/**
- * Re-emits upstream IDE cookies and our proxy auth cookie via Effect's `Cookies` collection so
- * Node/Web HTTP responses emit one `Set-Cookie` header per cookie (never comma-joined) and
- * promote cookies to `SameSite=None; Secure; Partitioned` when framed inside `t3code://` or HTTPS.
- */
+/** Emits separate `Set-Cookie` headers while preserving raw upstream `valueEncoded` and stripping `domain`. */
 export function buildProxyResponseCookies(input: {
   readonly upstreamCookies: Cookies.Cookies;
   readonly authCookie: { readonly name: string; readonly value: string } | null;
@@ -209,15 +205,24 @@ export function buildProxyResponseCookies(input: {
 }): Cookies.Cookies {
   let cookies = Cookies.empty;
   for (const cookie of Object.values(input.upstreamCookies.cookies)) {
+    const baseOptions = { ...cookie.options };
+    delete baseOptions.domain;
     const nextOptions: Cookies.Cookie["options"] = input.supportsSecurePartitioned
       ? {
-          ...cookie.options,
+          ...baseOptions,
           sameSite: "none",
           secure: true,
           partitioned: true,
         }
-      : cookie.options;
-    cookies = Cookies.setUnsafe(cookies, cookie.name, cookie.value, nextOptions);
+      : {
+          ...baseOptions,
+          secure: false,
+          partitioned: false,
+          ...(baseOptions.sameSite === "none" ? { sameSite: "lax" as const } : {}),
+        };
+    // Preserve `cookie.valueEncoded` directly via `Cookies.setCookie` so raw `/` paths in
+    // `vscode-secret-key-path` are never percent-encoded to `%2F`.
+    cookies = Cookies.setCookie(cookies, { ...cookie, options: nextOptions });
   }
   if (input.authCookie !== null) {
     cookies = Cookies.setUnsafe(
@@ -391,10 +396,12 @@ const authenticateProxyRequest = Effect.fn("EmbeddedIdeRoutes.authenticateProxyR
   cookieName: string,
 ) {
   const now = yield* Clock.currentTimeMillis;
-  // Electron frames `http://127.0.0.1` inside `t3code://app`, which Chromium treats as cross-site
-  // (requiring `SameSite=None; Secure; Partitioned`), while loopback is a trustworthy Secure origin.
+  // Use `SameSite=None; Secure; Partitioned` on HTTPS or when a cross-site frame (e.g. Electron
+  // `t3code://app`) embeds plain-HTTP loopback; keep `SameSite=Lax` (no `Secure`) for same-origin
+  // `http://localhost` tabs so Safari/WebKit accepts the cookies cleanly.
+  const isCrossSiteFrame = request.headers["sec-fetch-site"]?.trim().toLowerCase() === "cross-site";
   const supportsSecurePartitioned =
-    isSecureProxyRequest(request, url) || isLoopbackHostname(url.hostname);
+    isSecureProxyRequest(request, url) || (isLoopbackHostname(url.hostname) && isCrossSiteFrame);
   const cookies = parseCookieHeader(request.headers.cookie);
   const grantToken = cookies.get(cookieName);
   const existingGrant = grantToken ? activeProxyGrants.get(grantToken) : undefined;

@@ -5,9 +5,9 @@ import { describe, expect, it } from "vite-plus/test";
 import { buildProxyResponseCookies } from "./EmbeddedIdeRoutes.ts";
 
 describe("buildProxyResponseCookies", () => {
-  it("emits separate Set-Cookie headers for upstream VS Code cookies and proxy auth cookie", () => {
+  it("emits separate Set-Cookie headers and preserves raw unencoded slashes in upstream values", () => {
     const upstreamCookies = Cookies.fromSetCookie([
-      "vscode-secret-key-path=/api/ide/proxy/vscode/_vscode-cli/mint-key; SameSite=Strict; Path=/",
+      "vscode-secret-key-path=/api/ide/proxy/vscode/_vscode-cli/mint-key; Domain=127.0.0.1; SameSite=Strict; Path=/",
       "vscode-cli-secret-half=secret-half; SameSite=Strict; HttpOnly; Max-Age=2592000; Path=/",
     ]);
 
@@ -23,7 +23,16 @@ describe("buildProxyResponseCookies", () => {
     const setCookies = HttpServerResponse.toWeb(response).headers.getSetCookie();
 
     expect(setCookies).toHaveLength(3);
-    expect(setCookies.some((header) => header.startsWith("vscode-secret-key-path="))).toBe(true);
+    const secretPathHeader = setCookies.find((header) =>
+      header.startsWith("vscode-secret-key-path="),
+    );
+    expect(secretPathHeader).toBeDefined();
+    expect(secretPathHeader).toContain(
+      "vscode-secret-key-path=/api/ide/proxy/vscode/_vscode-cli/mint-key;",
+    );
+    expect(secretPathHeader).not.toContain("%2F");
+    expect(secretPathHeader).not.toContain("Domain=");
+
     expect(setCookies.some((header) => header.startsWith("vscode-cli-secret-half="))).toBe(true);
 
     const authHeader = setCookies.find((header) =>
@@ -44,8 +53,10 @@ describe("buildProxyResponseCookies", () => {
     }
   });
 
-  it("keeps SameSite=Lax on non-secure remote HTTP hosts", () => {
-    const upstreamCookies = Cookies.fromSetCookie(["upstream=1; SameSite=Lax; Path=/"]);
+  it("omits Secure/Partitioned and strips Domain on same-origin plain HTTP hosts (Safari compat)", () => {
+    const upstreamCookies = Cookies.fromSetCookie([
+      "upstream=/raw/path; Domain=127.0.0.1; SameSite=None; Secure; Path=/",
+    ]);
     const merged = buildProxyResponseCookies({
       upstreamCookies,
       authCookie: { name: "t3_ide_proxy_auth_3773", value: "grant-token-456" },
@@ -56,6 +67,12 @@ describe("buildProxyResponseCookies", () => {
     const setCookies = HttpServerResponse.toWeb(response).headers.getSetCookie();
 
     expect(setCookies).toHaveLength(2);
+    const upstreamHeader = setCookies.find((header) => header.startsWith("upstream=/raw/path;"));
+    expect(upstreamHeader).toBeDefined();
+    expect(upstreamHeader).toContain("SameSite=Lax");
+    expect(upstreamHeader).not.toContain("Secure");
+    expect(upstreamHeader).not.toContain("Domain=");
+
     const authHeader = setCookies.find((header) =>
       header.startsWith("t3_ide_proxy_auth_3773=grant-token-456"),
     );
