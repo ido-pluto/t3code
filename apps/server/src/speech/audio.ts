@@ -13,6 +13,13 @@ export function createSpeechAudio(config: {
   // Keep a generous 960ms offline tail so natural mid-sentence pauses (~1.4s with prefill) stay
   // intact without hard-splicing fast consonants, while still trimming long silences and edges.
   const tail = Math.ceil(((config.nativeStreaming ? 1650 : 960) * rate) / 1000 / frame);
+  // Cap trailing silence after the last strong speech frame (~250ms) on preview and final Stop so
+  // Whisper models do not hallucinate closing phrases ("תודה רבה" / "Thank you") into dead tail.
+  const finalTail = Math.ceil((250 * rate) / 1000 / frame);
+  // Final-stop noise gates aligned with live preview so ambient noise / clicks never reach Whisper.
+  const minFinalStrongVoicedFrames = 4; // ~128ms of high-confidence speech (probs >= 0.5)
+  const minStrongSpeechRun = 3; // ~96ms consecutive speech so isolated trailing clicks are trimmed
+  const minSpeechRms = 0.0025;
   const eligible = !config.nativeStreaming && !config.longForm;
   // Preserve the existing output-limit headroom and bounded offline retries.
   const maximum = Math.min(
@@ -33,6 +40,14 @@ export function createSpeechAudio(config: {
   let hangover = 0;
 
   const emptyPcm = new Float32Array(0);
+  const rmsOf = (pcm: Float32Array): number => {
+    let energy = 0;
+    for (let i = 0; i < pcm.length; i += 4) {
+      const s = pcm[i]!;
+      energy += s * s;
+    }
+    return Math.sqrt(energy / Math.max(1, Math.ceil(pcm.length / 4)));
+  };
   const raw = (from: number, to: number) => {
     const output = new Float32Array(to - from);
     // Binary search for the first block overlapping [from, to) to avoid O(B^2) scans.
@@ -192,19 +207,10 @@ export function createSpeechAudio(config: {
       const voicedStart = Math.max(base, firstKept * frame);
       // Cap trailing silence padding in live preview (~250ms past last strong speech) so Whisper
       // does not see a full second of dead silence at the end of pauses.
-      const cappedEndFrame = Math.min(lastKept, lastStrongVoiced + 8);
+      const cappedEndFrame = Math.min(lastKept, lastStrongVoiced + finalTail);
       const voicedEnd = Math.min(samples, (cappedEndFrame + 1) * frame);
       const pcm = read(voicedStart, voicedEnd);
-      if (pcm.length === 0) {
-        return { pcm: emptyPcm, voicedFrames: 0, trailingSilenceMs: 0, windowMs: 0 };
-      }
-      let energy = 0;
-      for (let i = 0; i < pcm.length; i += 4) {
-        const s = pcm[i]!;
-        energy += s * s;
-      }
-      const rms = Math.sqrt(energy / Math.max(1, Math.ceil(pcm.length / 4)));
-      if (rms < 0.0025) {
+      if (pcm.length === 0 || rmsOf(pcm) < minSpeechRms) {
         return { pcm: emptyPcm, voicedFrames: 0, trailingSilenceMs: 0, windowMs: 0 };
       }
       const trailingSilenceMs =
@@ -299,8 +305,42 @@ export function createSpeechAudio(config: {
         }
       }
       if (final && samples > start) {
-        const chunk = read(start, samples);
-        if (chunk.length) chunks.push(chunk);
+        let finalEnd = samples;
+        let hasStrongSpeech = true;
+        if (config.filterSilence) {
+          const firstFrame = Math.floor(start / frame);
+          const lastFrame = Math.floor((samples - 1) / frame);
+          let strongCount = 0;
+          let run = 0;
+          let lastStrongRunEnd = -1;
+          let lastAnyStrong = -1;
+          for (let f = firstFrame; f <= lastFrame; f++) {
+            if (probs[f]! >= 0.5) {
+              strongCount += 1;
+              lastAnyStrong = f;
+              run += 1;
+              if (run >= minStrongSpeechRun) {
+                lastStrongRunEnd = f;
+              }
+            } else {
+              run = 0;
+            }
+          }
+          const windowFrames = lastFrame - firstFrame + 1;
+          const requiredStrong = Math.min(minFinalStrongVoicedFrames, windowFrames);
+          if (strongCount < requiredStrong) {
+            hasStrongSpeech = false;
+          } else {
+            const speechEnd = lastStrongRunEnd >= 0 ? lastStrongRunEnd : lastAnyStrong;
+            finalEnd = Math.min(samples, (speechEnd + 1 + finalTail) * frame);
+          }
+        }
+        if (hasStrongSpeech) {
+          const chunk = read(start, finalEnd);
+          if (chunk.length && (!config.filterSilence || rmsOf(chunk) >= minSpeechRms)) {
+            chunks.push(chunk);
+          }
+        }
         start = samples;
       }
       return chunks;

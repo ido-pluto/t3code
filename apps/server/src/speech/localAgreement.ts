@@ -157,3 +157,31 @@ export function createLocalAgreementStream(config?: { readonly tailContextWords?
     },
   };
 }
+
+/**
+ * Strips the classic trailing `"תודה רבה"` Whisper end-of-recording hallucination when the live
+ * preview pass never heard it during speech, while preserving intentional `"תודה רבה"` utterances
+ * that did appear live. Self-contained so the native speech worker can embed it via `.toString()`.
+ */
+export function stripUnheardTrailingHallucination(
+  finalText: string,
+  liveHeardText: string,
+): string {
+  const trimmed = finalText.trim();
+  if (!trimmed) return "";
+  const normalizedLive = liveHeardText.normalize("NFKC").replace(/\p{M}/gu, "");
+  if (/תודה\s+רבה/u.test(normalizedLive)) {
+    return trimmed;
+  }
+  const normalizedFinal = trimmed.normalize("NFKC").replace(/\p{M}/gu, "");
+  const trailingThanks = /(?:^|[\s,–—-]+|(?<=[.!?…]))תודה\s+רבה[\s,.!?…–—]*$/u;
+  if (!trailingThanks.test(normalizedFinal)) {
+    return trimmed;
+  }
+  return trimmed
+    .replace(
+      /(?:^|[\s,–—-]+|(?<=[.!?…]))ת\p{M}*ו\p{M}*ד\p{M}*ה\p{M}*\s+ר\p{M}*ב\p{M}*ה\p{M}*[\s,.!?…–—]*$/u,
+      "",
+    )
+    .trim();
+}

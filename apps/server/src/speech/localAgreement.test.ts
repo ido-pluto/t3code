@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { createLocalAgreementStream } from "./localAgreement.ts";
+import { createLocalAgreementStream, stripUnheardTrailingHallucination } from "./localAgreement.ts";
 
 describe("createLocalAgreementStream", () => {
   it("holds back 3 trailing context words so the tail can self-correct before locking", () => {
@@ -56,5 +56,31 @@ describe("createLocalAgreementStream", () => {
       committed: "תבדוק את הקובץ של TypeScript בבקשה עכשיו. ותתקן את הבאג ב-API.",
       tentative: "",
     });
+  });
+});
+
+describe("stripUnheardTrailingHallucination", () => {
+  it("strips hallucinated trailing 'תודה רבה' when live preview never heard it", () => {
+    expect(stripUnheardTrailingHallucination("תודה רבה.", "")).toBe("");
+    expect(stripUnheardTrailingHallucination("תודה רבה!", "")).toBe("");
+    expect(stripUnheardTrailingHallucination("בוא נממש את זה. תודה רבה.", "בוא נממש את זה")).toBe(
+      "בוא נממש את זה.",
+    );
+    expect(stripUnheardTrailingHallucination("בוא נממש את זה? תודה רבה.", "בוא נממש את זה")).toBe(
+      "בוא נממש את זה?",
+    );
+    expect(stripUnheardTrailingHallucination("בוא נממש את זה, תודה רבה.", "בוא נממש את זה")).toBe(
+      "בוא נממש את זה",
+    );
+    expect(stripUnheardTrailingHallucination("בוא נממש את זה - תודה רבה", "בוא נממש את זה")).toBe(
+      "בוא נממש את זה",
+    );
+  });
+
+  it("preserves intentional 'תודה רבה' when live preview heard it", () => {
+    expect(stripUnheardTrailingHallucination("תודה רבה.", "תודה רבה")).toBe("תודה רבה.");
+    expect(stripUnheardTrailingHallucination("מעולה, תודה רבה.", "מעולה תודה רבה")).toBe(
+      "מעולה, תודה רבה.",
+    );
   });
 });

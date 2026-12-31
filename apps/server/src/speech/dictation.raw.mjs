@@ -302,9 +302,15 @@ process.on("message", async (message) => {
       const preview = await feed(message.pcm);
       process.send({ type: "t3-speech-reply", ok: true, revision: ++revision, preview });
     } else if (message.kind === "finish") {
+      const liveHeardBeforeStop = [localAgreement?.fullText() ?? "", lastPreviewRawText]
+        .filter(Boolean)
+        .join(" ");
       await feed(undefined, true);
       if (nativeStreaming && heardAudio) await stream.finalize();
-      const text = nativeStreaming ? (heardAudio ? stream.text.full : "") : texts.join(" ").trim();
+      let text = nativeStreaming ? (heardAudio ? stream.text.full : "") : texts.join(" ").trim();
+      if (liveWindowedPreview && text) {
+        text = stripUnheardTrailingHallucination(text, liveHeardBeforeStop);
+      }
       localAgreement?.reset();
       localAgreement = undefined;
       resetAsr();

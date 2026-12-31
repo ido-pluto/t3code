@@ -4,12 +4,13 @@ import * as NodeOS from "node:os";
 import * as NodeSea from "node:sea";
 import type { SpeechStreamText } from "@t3tools/contracts/speech";
 import { createSpeechAudio } from "./audio.ts";
-import { createLocalAgreementStream } from "./localAgreement.ts";
+import { createLocalAgreementStream, stripUnheardTrailingHallucination } from "./localAgreement.ts";
 import { rawAsset } from "../rawAsset.ts";
 
 const entry =
   `const createSpeechAudio = ${createSpeechAudio.toString()};\n` +
   `const createLocalAgreementStream = ${createLocalAgreementStream.toString()};\n` +
+  `const stripUnheardTrailingHallucination = ${stripUnheardTrailingHallucination.toString()};\n` +
   rawAsset("speech/dictation.raw.mjs");
 
 type Reply = {

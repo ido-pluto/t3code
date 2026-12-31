@@ -28,9 +28,57 @@ it("retains pre-roll, onset and offline/streaming tails without duplicating edge
     chunks.push(...audio.take(true));
     const retained = chunks.flatMap((chunk) => [...chunk]);
     expect(retained).toEqual([
-      ...pcm.subarray(6 * frame, (24 + (nativeStreaming ? 52 : 30)) * frame),
+      ...pcm.subarray(6 * frame, (24 + (nativeStreaming ? 52 : 8)) * frame),
     ]);
   }
+});
+
+it("preserves full 960ms mid-utterance pauses while trimming final trailing silence to ~250ms", () => {
+  const audio = make({ filterSilence: true });
+  // 15 frames voiced (10..24) + 25 frames pause (25..49, 800ms < 960ms tail) + 15 frames voiced (50..64) + 60 frames final silence (65..124)
+  const totalFrames = 125;
+  const pcm = frames(totalFrames);
+  for (let i = 0; i < totalFrames; i++) {
+    audio.append(pcm.subarray(i * frame, (i + 1) * frame));
+    const voiced = (i >= 10 && i < 25) || (i >= 50 && i < 65);
+    audio.score(i, [voiced ? 0.9 : 0]);
+  }
+  const chunks = audio.take(true);
+  expect(chunks).toHaveLength(1);
+  // Pre-roll starts at frame 0 (10 - 15 clamped to 0), mid pause 25..49 kept intact, end capped at 65 + 8 = 73.
+  expect([...chunks[0]!]).toEqual([...pcm.subarray(0, (65 + 8) * frame)]);
+});
+
+it("drops noise-only recordings and isolated trailing clicks on final take(true)", () => {
+  // 1. Ambient noise crossing 0.3 onset threshold without strong speech (>= 0.5) -> empty on Stop.
+  const noiseOnly = make({ filterSilence: true });
+  const noisePcm = frames(60);
+  for (let i = 0; i < 60; i++) {
+    noiseOnly.append(noisePcm.subarray(i * frame, (i + 1) * frame));
+    noiseOnly.score(i, [i >= 15 && i < 25 ? 0.38 : 0]);
+  }
+  expect(noiseOnly.take(true)).toEqual([]);
+
+  // 2. Near-silent low-RMS audio even with high VAD probability -> empty on Stop.
+  const lowRms = make({ filterSilence: true });
+  const quietPcm = new Float32Array(40 * frame).fill(0.0005);
+  for (let i = 0; i < 40; i++) {
+    lowRms.append(quietPcm.subarray(i * frame, (i + 1) * frame));
+    lowRms.score(i, [i >= 10 && i < 20 ? 0.9 : 0]);
+  }
+  expect(lowRms.take(true)).toEqual([]);
+
+  // 3. Real speech followed by silence + a 2-frame click/breath -> trims back to real speech end + 8.
+  const withTrailingClick = make({ filterSilence: true });
+  const clickPcm = frames(100);
+  for (let i = 0; i < 100; i++) {
+    withTrailingClick.append(clickPcm.subarray(i * frame, (i + 1) * frame));
+    const p = i >= 10 && i < 25 ? 0.9 : i >= 55 && i < 57 ? 0.65 : 0;
+    withTrailingClick.score(i, [p]);
+  }
+  const chunks = withTrailingClick.take(true);
+  expect(chunks).toHaveLength(1);
+  expect([...chunks[0]!]).toEqual([...clickPcm.subarray(0, (25 + 8) * frame)]);
 });
 
 it("plans at pauses while recording and preserves ordered audio and final tails", () => {
