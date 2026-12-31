@@ -350,7 +350,11 @@ export class VoiceInputSession {
         if (this.target?.attachRecording) {
           for (const listener of registryListeners) listener();
         }
-        if (state.phase !== "recording" && state.phase !== "transcribing")
+        if (
+          state.phase !== "recording" &&
+          state.phase !== "transcribing" &&
+          state.phase !== "post-processing"
+        )
           this.publishActivity(SILENT_ACTIVITY);
         if (state.phase === "error") {
           this.pendingSubmission = null;

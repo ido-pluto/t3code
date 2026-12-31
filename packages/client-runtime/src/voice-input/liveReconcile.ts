@@ -267,8 +267,7 @@ export function reconcileLiveDictationWithFinal(
 
 /**
  * Computes the incremental suffix to append when `nextCommitted` arrives after `previousInjected`,
- * handling both exact prefix growth and non-prefix revisions (punctuation / alias rewrites) so
- * live streaming never freezes mid-sentence even after user edits.
+ * preserving punctuation attachment and avoiding false matches on repeated words or empty tokens.
  */
 export function computeLiveAppendDelta(previousInjected: string, nextCommitted: string): string {
   if (nextCommitted.length === 0 || nextCommitted === previousInjected) return "";
@@ -282,30 +281,55 @@ export function computeLiveAppendDelta(previousInjected: string, nextCommitted: 
   if (prevWords.length === 0) return nextCommitted;
   if (nextWords.length === 0) return "";
 
-  // Anchor on the last 1-3 normalized words of `prevWords` inside `nextWords`.
+  const formatTail = (words: ReadonlyArray<string>): string => {
+    let out = "";
+    for (const token of words) {
+      if (out.length === 0) out = token;
+      else if (/^[,.;:!?)\]]/u.test(token)) out += token;
+      else out += ` ${token}`;
+    }
+    if (out.length === 0) return "";
+    return /^[,.;:!?)\]]/u.test(out) ? out : ` ${out}`;
+  };
+
+  // Anchor on the last 1-3 non-empty normalized words of `prevWords` nearest to `prevWords.length`.
   const maxAnchor = Math.min(3, prevWords.length, nextWords.length);
   for (let anchorLen = maxAnchor; anchorLen >= 1; anchorLen -= 1) {
-    const minSearchPos = Math.max(0, prevWords.length - anchorLen - 3);
-    for (let pos = nextWords.length - anchorLen; pos >= minSearchPos; pos -= 1) {
+    const expectedPos = prevWords.length - anchorLen;
+    let bestPos = -1;
+    let bestDist = Infinity;
+    for (let pos = 0; pos <= nextWords.length - anchorLen; pos += 1) {
       let matches = true;
       for (let i = 0; i < anchorLen; i += 1) {
-        if (
-          normalizeWord(nextWords[pos + i]!) !==
-          normalizeWord(prevWords[prevWords.length - anchorLen + i]!)
-        ) {
+        const nextNorm = normalizeWord(nextWords[pos + i]!);
+        const prevNorm = normalizeWord(prevWords[prevWords.length - anchorLen + i]!);
+        if (!prevNorm || nextNorm !== prevNorm) {
           matches = false;
           break;
         }
       }
       if (matches) {
-        const tail = nextWords.slice(pos + anchorLen);
-        return tail.length > 0 ? ` ${tail.join(" ")}` : "";
+        const dist = Math.abs(pos - expectedPos);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestPos = pos;
+        }
       }
+    }
+    if (bestPos !== -1) {
+      return formatTail(nextWords.slice(bestPos + anchorLen));
     }
   }
 
-  if (nextWords.length > prevWords.length) {
-    return ` ${nextWords.slice(prevWords.length).join(" ")}`;
+  // Only slice by length when `prevWords` and `nextWords` share at least one normalized word
+  // (avoids gluing words across a total language switch).
+  const prevNormSet = new Set(prevWords.map(normalizeWord).filter(Boolean));
+  const hasOverlap = nextWords.some((word) => {
+    const norm = normalizeWord(word);
+    return norm.length > 0 && prevNormSet.has(norm);
+  });
+  if (hasOverlap && nextWords.length > prevWords.length) {
+    return formatTail(nextWords.slice(prevWords.length));
   }
   return "";
 }

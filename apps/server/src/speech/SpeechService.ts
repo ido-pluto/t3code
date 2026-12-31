@@ -998,6 +998,7 @@ const make = Effect.gen(function* () {
     let started = false;
     let loaded: LoadedModel | undefined;
     let tinyAsrSession: TinyAsrPreview.TinyAsrPreviewSession | null = null;
+    let tinyLidDetector: TinyAsrPreview.TinyAsrLanguageDetector | null = null;
     yield* Effect.acquireRelease(
       Effect.suspend(() => {
         if (closing || activeOperation) return Effect.fail(new SpeechBusyError({ operation }));
@@ -1020,10 +1021,12 @@ const make = Effect.gen(function* () {
         yield* Effect.try({
           try: () => {
             tinyAsrSession?.dispose();
+            tinyLidDetector?.dispose();
           },
           catch: () => undefined,
         }).pipe(Effect.ignore);
         tinyAsrSession = null;
+        tinyLidDetector = null;
         if (!finished) {
           const dispose = Effect.promise(async () => {
             controller.abort();
@@ -1066,15 +1069,30 @@ const make = Effect.gen(function* () {
       definition.supportsTranslation &&
       streamModel.supportsTranslation &&
       rawLanguage !== "en";
+    const isGpuAccelerated =
+      typeof streamModel.backend === "string" &&
+      streamModel.backend.length > 0 &&
+      !/^(cpu|unknown)$/i.test(streamModel.backend);
     if (
       wire.partialText &&
       !streamModel.supportsStreaming &&
       !willTranslateToEnglish &&
       tinyAsrPreview
     ) {
-      tinyAsrSession = yield* tinyAsrPreview
-        .openSession(rawLanguage, modelPrimaryLanguage)
-        .pipe(Effect.orElseSucceed(() => null));
+      if (isGpuAccelerated) {
+        // GPU-accelerated models (e.g. Metal on Apple Silicon) run LocalAgreement-2 streaming
+        // directly on the primary model (~130ms) with a 3-word revisable context tail; use
+        // TinyLID only when auto-detecting language so there is zero 2-model mismatch.
+        if (rawLanguage === "auto") {
+          tinyLidDetector = yield* tinyAsrPreview
+            .openLanguageDetector(modelPrimaryLanguage)
+            .pipe(Effect.orElseSucceed(() => null));
+        }
+      } else {
+        tinyAsrSession = yield* tinyAsrPreview
+          .openSession(rawLanguage, modelPrimaryLanguage)
+          .pipe(Effect.orElseSucceed(() => null));
+      }
     }
     const vadPath = yield* silenceModelPath(streamModel, options, streamModel.supportsStreaming);
     let translateToEnglish = false;
@@ -1092,6 +1110,7 @@ const make = Effect.gen(function* () {
       if (rawLanguage !== "auto") return undefined;
       const candidate =
         detectedStreamLanguage ??
+        tinyLidDetector?.detectedLanguage() ??
         tinyAsrSession?.detectedLanguage() ??
         (fallbackToModelPrimary ? modelPrimaryLanguage : undefined);
       if (!candidate) return undefined;
@@ -1108,10 +1127,11 @@ const make = Effect.gen(function* () {
         streamModel.supportsVocabulary && !translateToEnglish && recognitionWords.length
           ? recognitionWords
           : undefined;
-      // When TinyLID is running in auto mode, keep initial language unset so TinyLID's real
-      // spoken-language detection locks the exact language for the final pass (he, en, etc.).
+      // When TinyLID is running in auto mode, keep initial language unset until TinyLID identifies
+      // the spoken language (or fall back to the model's specialist language when TinyLID is absent).
+      const hasLiveLid = tinyLidDetector !== null || tinyAsrSession !== null;
       const initialLanguage =
-        rawLanguage === "auto" && !tinyAsrSession && modelPrimaryLanguage
+        rawLanguage === "auto" && !hasLiveLid && modelPrimaryLanguage
           ? modelPrimaryLanguage
           : rawLanguage;
       const hint = nativeSpeechLanguage(streamModel.languages, initialLanguage);
@@ -1121,7 +1141,7 @@ const make = Effect.gen(function* () {
         ...(translateToEnglish ? { task: "translate", targetLanguage: "en" } : {}),
         ...(vocabulary ? { vocabulary } : {}),
       };
-      // When TinyASR handles live streaming preview, the backend model only buffers for the final pass.
+      // When TinyASR is not handling live preview, the GPU backend model streams via LocalAgreement-2.
       const livePreview = wire.partialText && !streamModel.supportsStreaming && !tinyAsrSession;
       await streamModel.begin(nativeOptions, options.speechSilenceFiltering, vadPath, livePreview);
       correct = makeSpeechTextCorrector(vocabulary ? [] : customWords, options.speechCustomWords);
@@ -1186,6 +1206,17 @@ const make = Effect.gen(function* () {
             });
           const pcm = decodeSpeechPcm(bytes, wire.audioEncoding);
           if (finalPass() || shouldRetainForRetry()) received.push(pcm);
+          if (tinyLidDetector) {
+            try {
+              const detected = tinyLidDetector.push(pcm);
+              if (detected) detectedStreamLanguage = detected;
+            } catch {
+              try {
+                tinyLidDetector.dispose();
+              } catch {}
+              tinyLidDetector = null;
+            }
+          }
           let tinyPreview: ReturnType<TinyAsrPreview.TinyAsrPreviewSession["push"]> = null;
           if (tinyAsrSession) {
             try {
@@ -1230,12 +1261,15 @@ const make = Effect.gen(function* () {
           };
         }),
       finish: run(async () => {
-        const finalDetected = tinyAsrSession?.detectedLanguage();
+        const finalDetected =
+          tinyLidDetector?.detectedLanguage() ?? tinyAsrSession?.detectedLanguage();
         if (finalDetected) detectedStreamLanguage = finalDetected;
         try {
           tinyAsrSession?.dispose();
+          tinyLidDetector?.dispose();
         } catch {}
         tinyAsrSession = null;
+        tinyLidDetector = null;
         const finishLanguageHint = resolveAutoDetectedHint(true);
         let text: string;
         try {

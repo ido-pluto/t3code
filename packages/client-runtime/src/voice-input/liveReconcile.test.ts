@@ -85,6 +85,14 @@ describe("computeLiveAppendDelta", () => {
   it("extracts trailing new words even when an earlier word or punctuation was revised", () => {
     expect(computeLiveAppendDelta("שלום אני בודק", "שלום, אני בודק את הקוד")).toBe(" את הקוד");
   });
+
+  it("does not drop repeated words when anchoring near the previous tail", () => {
+    expect(computeLiveAppendDelta("foo bar baz", "foo qux baz hello baz")).toBe(" hello baz");
+  });
+
+  it("preserves leading punctuation without injecting a stray space", () => {
+    expect(computeLiveAppendDelta("שלום עולם", "שלום עולם, אני")).toBe(", אני");
+  });
 });
 
 describe("reconcileMultiSegmentLiveDictation", () => {

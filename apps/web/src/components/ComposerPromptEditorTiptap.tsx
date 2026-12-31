@@ -52,10 +52,7 @@ import {
   serializeAssistantCitation,
   withAssistantCitationComment,
 } from "@t3tools/shared/assistantCitations";
-import {
-  computeLiveAppendDelta,
-  reconcileMultiSegmentLiveDictation,
-} from "@t3tools/client-runtime/voice-input";
+import { computeLiveAppendDelta } from "@t3tools/client-runtime/voice-input";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextClipboardHtml,
@@ -1118,24 +1115,18 @@ const ComposerImeSelectAll = Extension.create({
 
 const ChipSelectionPluginKey = new PluginKey<DecorationSet>("composer-chip-range-selection");
 
-type LiveDictationSegment = {
-  readonly from: number;
-  readonly to: number;
-  readonly outerFrom: number;
-  readonly outerTo: number;
-  readonly injected: string;
-};
+const DICTATION_INSERT_META = "composer-dictation-insert";
 
 type LiveDictationPluginState = {
   readonly tentative: string;
-  readonly segments: ReadonlyArray<LiveDictationSegment>;
   readonly totalInjectedCommitted: string;
+  readonly lastInsertPos: number | null;
 };
 
 const EMPTY_LIVE_DICTATION_STATE: LiveDictationPluginState = {
   tentative: "",
-  segments: [],
   totalInjectedCommitted: "",
+  lastInsertPos: null,
 };
 
 const DictationPreviewPluginKey = new PluginKey<LiveDictationPluginState>(
@@ -1144,51 +1135,65 @@ const DictationPreviewPluginKey = new PluginKey<LiveDictationPluginState>(
 
 const selectDictationPreview = (activity: VoiceInputSessionActivity) => activity.preview;
 
-function safeSegmentDeleteBounds(
-  doc: ProseMirrorNode,
-  segment: LiveDictationSegment,
-): { from: number; to: number } {
-  const docSize = doc.content.size;
-  const innerFrom = Math.max(0, Math.min(segment.from, docSize));
-  const innerTo = Math.max(innerFrom, Math.min(segment.to, docSize));
-  const outerFrom = Math.max(0, Math.min(segment.outerFrom, innerFrom));
-  const outerTo = Math.max(innerTo, Math.min(segment.outerTo, docSize));
-  let delFrom = innerFrom;
-  let delTo = innerTo;
-  if (
-    outerFrom < innerFrom &&
-    /^\s+$/u.test(doc.textBetween(outerFrom, innerFrom, "\n", "\ufffc"))
-  ) {
-    delFrom = outerFrom;
+function resolveDictationInsertPos(state: EditorState, lastInsertPos: number | null): number {
+  const docSize = state.doc.content.size;
+  if (state.selection.empty) {
+    return Math.max(0, Math.min(state.selection.head, docSize));
   }
-  if (outerTo > innerTo && /^\s+$/u.test(doc.textBetween(innerTo, outerTo, "\n", "\ufffc"))) {
-    delTo = outerTo;
+  if (lastInsertPos !== null) {
+    return Math.max(0, Math.min(lastInsertPos, docSize));
   }
-  return { from: delFrom, to: delTo };
+  return Math.max(0, Math.min(state.selection.to, docSize));
 }
 
-function rangeContainsNonTextAtom(doc: ProseMirrorNode, from: number, to: number): boolean {
-  let found = false;
-  doc.nodesBetween(from, to, (node) => {
-    if (found) return false;
-    if (node.isInline && node.isAtom && !node.isText) {
-      found = true;
-      return false;
+function insertDictatedChunkIntoTransaction(
+  tr: Transaction,
+  chunk: string,
+  targetPos: number,
+  followCaret: boolean,
+): number | null {
+  const clean = chunk.trim();
+  if (clean.length === 0) return null;
+  const docSize = tr.doc.content.size;
+  const safePos = TextSelection.near(
+    tr.doc.resolve(Math.max(0, Math.min(targetPos, docSize))),
+  ).head;
+  const $anchor = tr.doc.resolve(safePos);
+
+  if ($anchor.parent.type.spec.code) {
+    const afterCodeBlock = $anchor.after();
+    const nextNode = tr.doc.resolve(afterCodeBlock).nodeAfter;
+    let insertAt = afterCodeBlock + 1;
+    if (nextNode?.type.name !== "paragraph") {
+      tr.insert(afterCodeBlock, tr.doc.type.schema.nodes.paragraph!.create());
+      insertAt = afterCodeBlock + 1;
     }
-    return true;
-  });
-  return found;
-}
+    tr.insertText(clean, insertAt, insertAt);
+    const nextPos = insertAt + clean.length;
+    if (followCaret) {
+      tr.setSelection(TextSelection.near(tr.doc.resolve(nextPos)));
+    }
+    return nextPos;
+  }
 
-function isSegmentEditableTextRange(doc: ProseMirrorNode, segment: LiveDictationSegment): boolean {
-  const docSize = doc.content.size;
-  const from = Math.max(0, Math.min(segment.from, docSize));
-  const to = Math.max(from, Math.min(segment.to, docSize));
-  const $from = doc.resolve(from);
-  const $to = doc.resolve(to);
-  return (
-    $from.parent.inlineContent && $from.sameParent($to) && !rangeContainsNonTextAtom(doc, from, to)
+  if (!$anchor.parent.inlineContent) return null;
+  const beforeText = $anchor.parent.textBetween(0, $anchor.parentOffset, "\n", "\ufffc");
+  const afterText = $anchor.parent.textBetween(
+    $anchor.parentOffset,
+    $anchor.parent.content.size,
+    "\n",
+    "\ufffc",
   );
+  const startsWithPunct = /^[,.;:!?)\]]/u.test(clean);
+  const leadSpace =
+    !startsWithPunct && beforeText.length > 0 && !/\s$/u.test(beforeText) ? " " : "";
+  const trailSpace = afterText.length > 0 && !/^\s/u.test(afterText) ? " " : "";
+  tr.insertText(`${leadSpace}${clean}${trailSpace}`, safePos, safePos);
+  const nextPos = safePos + leadSpace.length + clean.length;
+  if (followCaret) {
+    tr.setSelection(TextSelection.near(tr.doc.resolve(nextPos)));
+  }
+  return nextPos;
 }
 
 function clearLiveDictationFromEditor(
@@ -1199,9 +1204,9 @@ function clearLiveDictationFromEditor(
   const live = DictationPreviewPluginKey.getState(editor.state);
   if (
     !live ||
-    (live.segments.length === 0 &&
-      live.tentative.length === 0 &&
-      live.totalInjectedCommitted.length === 0)
+    (live.tentative.length === 0 &&
+      live.totalInjectedCommitted.length === 0 &&
+      live.lastInsertPos === null)
   ) {
     return;
   }
@@ -1210,15 +1215,6 @@ function clearLiveDictationFromEditor(
     .setMeta("addToHistory", false);
   if (options.silent) {
     tr.setMeta(SILENT_SELECTION_META, true);
-  }
-  // Delete from last segment to first so earlier document positions stay valid.
-  for (let i = live.segments.length - 1; i >= 0; i -= 1) {
-    const seg = live.segments[i]!;
-    if (!isSegmentEditableTextRange(tr.doc, seg)) continue;
-    const bounds = safeSegmentDeleteBounds(tr.doc, seg);
-    if (bounds.to > bounds.from && !rangeContainsNonTextAtom(tr.doc, bounds.from, bounds.to)) {
-      tr.delete(bounds.from, bounds.to);
-    }
   }
   editor.view.dispatch(tr);
 }
@@ -1236,74 +1232,24 @@ function reconcileLiveDictationFromEditor(
 } | null {
   if (editor.isDestroyed) return null;
   const live = DictationPreviewPluginKey.getState(editor.state);
-  if (!live || live.segments.length === 0 || live.totalInjectedCommitted.length === 0) {
+  if (!live || (live.totalInjectedCommitted.length === 0 && live.tentative.length === 0)) {
     return null;
   }
 
-  const doc = editor.state.doc;
-  const docSize = doc.content.size;
-  const editableSegments = live.segments
-    .map((seg) => ({
-      seg,
-      from: Math.max(0, Math.min(seg.from, docSize)),
-      to: Math.max(Math.max(0, Math.min(seg.from, docSize)), Math.min(seg.to, docSize)),
-    }))
-    .filter(({ seg }) => isSegmentEditableTextRange(doc, seg));
+  const cleanFinal = finalTranscript.trim();
+  const trailingDelta =
+    cleanFinal.length > 0
+      ? computeLiveAppendDelta(live.totalInjectedCommitted, cleanFinal).trim()
+      : "";
 
-  if (editableSegments.length === 0) {
-    editor.view.dispatch(
-      editor.state.tr
-        .setMeta(DictationPreviewPluginKey, EMPTY_LIVE_DICTATION_STATE)
-        .setMeta("addToHistory", false),
-    );
-    return null;
-  }
-
-  const segmentInputs = editableSegments.map(({ seg, from, to }) => ({
-    injected: seg.injected,
-    edited: to > from ? doc.textBetween(from, to, "\n", "\ufffc") : "",
-  }));
-  const reconciledTexts = reconcileMultiSegmentLiveDictation(segmentInputs, finalTranscript);
-
-  // Pair each segment with its reconciled text, then apply replacements in descending document
-  // position order so earlier edits never shift positions even if a later segment was inserted
-  // above an earlier one (e.g. user moved caret backwards mid-dictation).
-  const editsByDescendingPos = editableSegments
-    .map((entry, idx) => ({
-      ...entry,
-      isChronologicallyLast: idx === editableSegments.length - 1,
-      replacement: (reconciledTexts[idx] ?? "").trim(),
-    }))
-    .toSorted((a, b) => b.from - a.from);
-
-  const tr = editor.state.tr
-    .setMeta(DictationPreviewPluginKey, EMPTY_LIVE_DICTATION_STATE)
-    .setMeta("addToHistory", false);
-
-  let lastSpokenCaretPos: number | null = null;
-  for (const entry of editsByDescendingPos) {
-    const { seg, from, to, replacement, isChronologicallyLast } = entry;
-    if (replacement.length === 0) {
-      const bounds = safeSegmentDeleteBounds(tr.doc, seg);
-      if (bounds.to > bounds.from && !rangeContainsNonTextAtom(tr.doc, bounds.from, bounds.to)) {
-        tr.delete(bounds.from, bounds.to);
-      }
-      if (isChronologicallyLast) {
-        lastSpokenCaretPos = bounds.from;
-      }
-    } else {
-      tr.insertText(replacement, from, to);
-      if (isChronologicallyLast) {
-        lastSpokenCaretPos = from + replacement.length;
-      } else if (lastSpokenCaretPos !== null && from <= lastSpokenCaretPos) {
-        lastSpokenCaretPos += replacement.length - (to - from);
-      }
-    }
-  }
-
-  if (lastSpokenCaretPos !== null) {
-    const clampedCaret = Math.max(1, Math.min(lastSpokenCaretPos, tr.doc.content.size));
-    tr.setSelection(TextSelection.near(tr.doc.resolve(clampedCaret)));
+  const tr = editor.state.tr.setMeta(DictationPreviewPluginKey, EMPTY_LIVE_DICTATION_STATE);
+  if (trailingDelta.length > 0) {
+    const targetPos = resolveDictationInsertPos(editor.state, live.lastInsertPos);
+    const followCaret = editor.state.selection.empty;
+    tr.setMeta(DICTATION_INSERT_META, true);
+    insertDictatedChunkIntoTransaction(tr, trailingDelta, targetPos, followCaret);
+  } else {
+    tr.setMeta("addToHistory", false);
   }
   editor.view.dispatch(tr);
 
@@ -1335,109 +1281,79 @@ const ComposerDictationPreviewExtension = Extension.create({
               | LiveDictationPluginState
               | undefined;
             if (meta !== undefined) return meta;
-            if (!tr.docChanged || value.segments.length === 0) return value;
-            // Bias `from` right (1) and `to` left (-1) so text, Enter, or pasted code blocks
-            // inserted immediately before or after a dictated segment stay outside the segment,
-            // while edits/deletions strictly inside the segment stay tracked cleanly.
-            const mappedSegments = value.segments.map((seg) => {
-              const from = tr.mapping.map(seg.from, 1);
-              const to = Math.max(from, tr.mapping.map(seg.to, -1));
-              const outerFrom = Math.min(from, tr.mapping.map(seg.outerFrom, 1));
-              const outerTo = Math.max(to, tr.mapping.map(seg.outerTo, -1));
-              return { ...seg, from, to, outerFrom, outerTo };
-            });
-            return { ...value, segments: mappedSegments };
+            if (!tr.docChanged || value.lastInsertPos === null) return value;
+            return {
+              ...value,
+              lastInsertPos: tr.mapping.map(value.lastInsertPos, 1),
+            };
           },
         },
         props: {
           decorations(state) {
             const live = DictationPreviewPluginKey.getState(state) ?? EMPTY_LIVE_DICTATION_STATE;
+            const trimmedTentative = live.tentative.trim();
+            if (trimmedTentative.length === 0) return DecorationSet.empty;
+
+            const rawAnchorPos = resolveDictationInsertPos(state, live.lastInsertPos);
+            const anchorPos = TextSelection.near(state.doc.resolve(rawAnchorPos)).head;
+            const $anchor = state.doc.resolve(anchorPos);
+            if (!$anchor.parent.inlineContent || $anchor.parent.type.spec.code) {
+              return DecorationSet.empty;
+            }
+
             const decorations: Decoration[] = [];
-            const docSize = state.doc.content.size;
+            const parentTextBefore = $anchor.parent.textBetween(
+              0,
+              $anchor.parentOffset,
+              "\n",
+              "\ufffc",
+            );
+            const parentTextAfter = $anchor.parent.textBetween(
+              $anchor.parentOffset,
+              $anchor.parent.content.size,
+              "\n",
+              "\ufffc",
+            );
+            const startsWithPunct = /^[,.;:!?)\]]/u.test(trimmedTentative);
+            const needsLeadingSpace =
+              !startsWithPunct && parentTextBefore.length > 0 && !/\s$/u.test(parentTextBefore);
+            const needsTrailingSpace = parentTextAfter.length > 0 && !/^\s/u.test(parentTextAfter);
 
-            for (const seg of live.segments) {
-              const from = Math.max(0, Math.min(seg.from, docSize));
-              const to = Math.max(from, Math.min(seg.to, docSize));
-              if (to > from) {
-                decorations.push(
-                  Decoration.inline(from, to, {
-                    class: "text-muted-foreground",
-                    "data-composer-dictation-committed": "true",
-                  }),
-                );
-              }
+            const dir = textDirection(trimmedTentative);
+            if ($anchor.parent.content.size === 0 && $anchor.depth >= 1 && dir) {
+              decorations.push(Decoration.node($anchor.before(), $anchor.after(), { dir }));
             }
 
-            const tentative = live.tentative;
-            if (tentative.trim().length > 0) {
-              const lastSeg = live.segments.at(-1);
-              const rawAnchorPos = lastSeg
-                ? Math.max(0, Math.min(lastSeg.to, docSize))
-                : state.selection.$head.pos;
-              const safeAnchorSelection = TextSelection.near(state.doc.resolve(rawAnchorPos));
-              const anchorPos = safeAnchorSelection.head;
-              const $anchor = state.doc.resolve(anchorPos);
-              if ($anchor.parent.inlineContent) {
-                const parentTextBefore = $anchor.parent.textBetween(
-                  0,
-                  $anchor.parentOffset,
-                  "\n",
-                  "\ufffc",
-                );
-                const parentTextAfter = $anchor.parent.textBetween(
-                  $anchor.parentOffset,
-                  $anchor.parent.content.size,
-                  "\n",
-                  "\ufffc",
-                );
-                const trimmedTentative = tentative.trim();
-                const needsLeadingSpace =
-                  parentTextBefore.length > 0 && !/\s$/u.test(parentTextBefore);
-                const needsTrailingSpace =
-                  parentTextAfter.length > 0 && !/^\s/u.test(parentTextAfter);
+            decorations.push(
+              Decoration.widget(
+                anchorPos,
+                (view) => {
+                  const ownerDoc = view.dom.ownerDocument;
+                  const host = ownerDoc.createElement("span");
+                  host.dataset.composerDictationPreview = "true";
+                  host.contentEditable = "false";
+                  host.setAttribute("aria-live", "polite");
+                  host.className = "pointer-events-none select-none";
+                  if (needsLeadingSpace) {
+                    host.appendChild(ownerDoc.createTextNode(" "));
+                  }
+                  const tentativeBdi = ownerDoc.createElement("bdi");
+                  tentativeBdi.className = "text-muted-foreground/70";
+                  tentativeBdi.textContent = trimmedTentative;
+                  host.appendChild(tentativeBdi);
+                  if (needsTrailingSpace) {
+                    host.appendChild(ownerDoc.createTextNode(" "));
+                  }
+                  return host;
+                },
+                {
+                  side: 1,
+                  key: `dictation:${anchorPos}:${needsLeadingSpace ? "1" : "0"}:${needsTrailingSpace ? "1" : "0"}:${trimmedTentative}`,
+                },
+              ),
+            );
 
-                const dir = textDirection(trimmedTentative);
-                if ($anchor.parent.content.size === 0 && $anchor.depth >= 1 && dir) {
-                  decorations.push(
-                    Decoration.node($anchor.before(), $anchor.after(), {
-                      dir,
-                    }),
-                  );
-                }
-
-                decorations.push(
-                  Decoration.widget(
-                    anchorPos,
-                    () => {
-                      const host = document.createElement("span");
-                      host.dataset.composerDictationPreview = "true";
-                      host.contentEditable = "false";
-                      host.setAttribute("aria-live", "polite");
-                      host.className = "pointer-events-none select-none";
-                      if (needsLeadingSpace) {
-                        host.appendChild(document.createTextNode(" "));
-                      }
-                      const tentativeBdi = document.createElement("bdi");
-                      tentativeBdi.className = "text-muted-foreground/70";
-                      tentativeBdi.textContent = trimmedTentative;
-                      host.appendChild(tentativeBdi);
-                      if (needsTrailingSpace) {
-                        host.appendChild(document.createTextNode(" "));
-                      }
-                      return host;
-                    },
-                    {
-                      side: -1,
-                      key: `dictation:${anchorPos}:${needsLeadingSpace ? "1" : "0"}:${needsTrailingSpace ? "1" : "0"}:${trimmedTentative}`,
-                    },
-                  ),
-                );
-              }
-            }
-
-            return decorations.length === 0
-              ? DecorationSet.empty
-              : DecorationSet.create(state.doc, decorations);
+            return DecorationSet.create(state.doc, decorations);
           },
         },
       }),
@@ -1448,15 +1364,15 @@ const ComposerDictationPreviewExtension = Extension.create({
 /** Scrolls the editor container down so the end of the live dictation stays visible. */
 function revealDictationPreviewInEditor(editor: TiptapEditor): void {
   const scroller = editor.view.dom;
-  const widget =
-    scroller.querySelector<HTMLElement>('[data-composer-dictation-preview="true"]') ??
-    Array.from(
-      scroller.querySelectorAll<HTMLElement>('[data-composer-dictation-committed="true"]'),
-    ).at(-1);
-  if (!widget) return;
+  const widget = scroller.querySelector<HTMLElement>('[data-composer-dictation-preview="true"]');
+  if (!widget) {
+    scrollTiptapCaretIntoView(editor);
+    return;
+  }
   const widgetRect = widget.getBoundingClientRect();
   const box = scroller.getBoundingClientRect();
-  const style = getComputedStyle(scroller);
+  const win = scroller.ownerDocument.defaultView ?? window;
+  const style = win.getComputedStyle(scroller);
   const bottom = box.bottom - parseFloat(style.paddingBottom);
   const top = box.top + parseFloat(style.paddingTop);
   if (widgetRect.bottom > bottom) {
@@ -1490,7 +1406,7 @@ function ComposerDictationInlineBridge({
     active && Boolean(preview && `${preview.committed}${preview.tentative}`.trim());
   const onChangeStable = useStableCallback(onHasPreviewChange);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- streams editable committed words into the doc and updates tentative ghost text
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- appends stable dictated chunks as editable undoable text and updates the revisable tentative tail
   useLayoutEffect(() => {
     onChangeStable(hasPreview);
     if (!editor || editor.isDestroyed) return;
@@ -1506,154 +1422,20 @@ function ComposerDictationInlineBridge({
     let didInsert = false;
     if (nextCommitted.length > 0 && nextCommitted !== current.totalInjectedCommitted) {
       const delta = computeLiveAppendDelta(current.totalInjectedCommitted, nextCommitted);
-      const { selection } = editor.state;
-      const doc = editor.state.doc;
-      const docSize = doc.content.size;
-      const lastSeg = current.segments.at(-1);
-
-      // Handle full non-prefix replacement cleanly ONLY when there is a single untouched segment
-      // (e.g. TinyASR auto-detect language switch before the user edited anything).
-      const singleUntouched =
-        delta.length === 0 &&
-        current.segments.length === 1 &&
-        lastSeg !== undefined &&
-        isSegmentEditableTextRange(doc, lastSeg) &&
-        doc
-          .textBetween(
-            Math.max(0, Math.min(lastSeg.from, docSize)),
-            Math.max(Math.max(0, Math.min(lastSeg.from, docSize)), Math.min(lastSeg.to, docSize)),
-            "\n",
-            "\ufffc",
-          )
-          .trim() === lastSeg.injected.trim();
-
-      if (singleUntouched && lastSeg) {
-        didInsert = true;
-        const rFrom = Math.max(0, Math.min(lastSeg.from, docSize));
-        const rTo = Math.max(rFrom, Math.min(lastSeg.to, docSize));
-        const tr = editor.state.tr.setMeta("addToHistory", false);
-        tr.insertText(nextCommitted, rFrom, rTo);
-        const nextTo = rFrom + nextCommitted.length;
-        const outerDelta = nextTo - rTo;
-        if (selection.empty && selection.head === rTo) {
-          tr.setSelection(TextSelection.near(tr.doc.resolve(nextTo)));
-        }
-        tr.setMeta(DictationPreviewPluginKey, {
-          tentative: nextTentative,
-          segments: [
-            {
-              from: rFrom,
-              to: nextTo,
-              outerFrom: lastSeg.outerFrom,
-              outerTo: lastSeg.outerTo + outerDelta,
-              injected: nextCommitted,
-            },
-          ],
-          totalInjectedCommitted: nextCommitted,
-        } satisfies LiveDictationPluginState);
-        editor.view.dispatch(tr);
-        revealDictationPreviewInEditor(editor);
-      } else if (delta.trim().length > 0) {
-        const cleanDelta = delta.trim();
-        const caretInsideAnySegment = current.segments.some(
-          (seg) => selection.head >= seg.from && selection.head <= seg.to,
-        );
-        const canAppendToLast =
-          lastSeg !== undefined &&
-          isSegmentEditableTextRange(doc, lastSeg) &&
-          (caretInsideAnySegment || (selection.empty && selection.head === lastSeg.to));
-
-        const tr = editor.state.tr.setMeta("addToHistory", false);
-        if (canAppendToLast && lastSeg) {
-          const insertAt = Math.max(0, Math.min(lastSeg.to, docSize));
-          const $insert = doc.resolve(insertAt);
-          if ($insert.parent.inlineContent) {
-            didInsert = true;
-            const caretAtEnd = selection.empty && selection.head === insertAt;
-            const beforeInsert = $insert.parent.textBetween(
-              0,
-              $insert.parentOffset,
-              "\n",
-              "\ufffc",
-            );
-            const needsSpace = beforeInsert.length > 0 && !/\s$/u.test(beforeInsert);
-            const chunk = needsSpace ? ` ${cleanDelta}` : cleanDelta;
-            tr.insertText(chunk, insertAt, insertAt);
-            const nextTo = insertAt + chunk.length;
-            const nextOuterTo = lastSeg.outerTo + chunk.length;
-            if (caretAtEnd) {
-              tr.setSelection(TextSelection.near(tr.doc.resolve(nextTo)));
-            }
-            const nextSegments = [
-              ...current.segments.slice(0, -1),
-              {
-                ...lastSeg,
-                to: nextTo,
-                outerTo: nextOuterTo,
-                injected:
-                  lastSeg.injected.length > 0 ? `${lastSeg.injected} ${cleanDelta}` : cleanDelta,
-              },
-            ];
-            tr.setMeta(DictationPreviewPluginKey, {
-              tentative: nextTentative,
-              segments: nextSegments,
-              totalInjectedCommitted: nextCommitted,
-            } satisfies LiveDictationPluginState);
-            editor.view.dispatch(tr);
-            revealDictationPreviewInEditor(editor);
-          }
-        } else {
-          // User either just started speaking, pressed Enter, pasted a code block/example, or
-          // placed the caret outside previous segments: open a fresh editable segment at the caret!
-          const safeSelection = TextSelection.near(doc.resolve(selection.head));
-          const anchorPos = safeSelection.head;
-          const $anchor = doc.resolve(anchorPos);
-          if ($anchor.parent.inlineContent) {
-            didInsert = true;
-            const beforeText = $anchor.parent.textBetween(0, $anchor.parentOffset, "\n", "\ufffc");
-            const afterText = $anchor.parent.textBetween(
-              $anchor.parentOffset,
-              $anchor.parent.content.size,
-              "\n",
-              "\ufffc",
-            );
-            const leadSpace = beforeText.length > 0 && !/\s$/u.test(beforeText) ? " " : "";
-            const trailSpace = afterText.length > 0 && !/^\s/u.test(afterText) ? " " : "";
-            const fullInsert = `${leadSpace}${cleanDelta}${trailSpace}`;
-            tr.insertText(fullInsert, anchorPos, anchorPos);
-            const innerFrom = anchorPos + leadSpace.length;
-            const innerTo = innerFrom + cleanDelta.length;
-            const outerTo = innerTo + trailSpace.length;
-            tr.setSelection(TextSelection.near(tr.doc.resolve(innerTo)));
-            // Map earlier segments through this insertion in case the user moved the caret above them.
-            const mappedPrev = current.segments.map((seg) => {
-              const from = tr.mapping.map(seg.from, 1);
-              const to = Math.max(from, tr.mapping.map(seg.to, -1));
-              return {
-                ...seg,
-                from,
-                to,
-                outerFrom: Math.min(from, tr.mapping.map(seg.outerFrom, 1)),
-                outerTo: Math.max(to, tr.mapping.map(seg.outerTo, -1)),
-              };
-            });
-            tr.setMeta(DictationPreviewPluginKey, {
-              tentative: nextTentative,
-              segments: [
-                ...mappedPrev,
-                {
-                  from: innerFrom,
-                  to: innerTo,
-                  outerFrom: anchorPos,
-                  outerTo,
-                  injected: cleanDelta,
-                },
-              ],
-              totalInjectedCommitted: nextCommitted,
-            } satisfies LiveDictationPluginState);
-            editor.view.dispatch(tr);
-            revealDictationPreviewInEditor(editor);
-          }
+      if (delta.trim().length > 0) {
+        const targetPos = resolveDictationInsertPos(editor.state, current.lastInsertPos);
+        const followCaret = editor.state.selection.empty;
+        const tr = editor.state.tr.setMeta(DICTATION_INSERT_META, true);
+        const nextPos = insertDictatedChunkIntoTransaction(tr, delta, targetPos, followCaret);
+        if (nextPos !== null) {
+          didInsert = true;
+          tr.setMeta(DictationPreviewPluginKey, {
+            tentative: nextTentative,
+            totalInjectedCommitted: nextCommitted,
+            lastInsertPos: nextPos,
+          } satisfies LiveDictationPluginState);
+          editor.view.dispatch(tr);
+          revealDictationPreviewInEditor(editor);
         }
       }
     }
@@ -1672,7 +1454,7 @@ function ComposerDictationInlineBridge({
     }
   }, [active, editor, hasPreview, onChangeStable, preview]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- silently clears uncommitted live dictation text on draft switch or unmount without overwriting the incoming draft
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- silently clears tentative dictation state on draft switch or unmount without touching committed text
   useLayoutEffect(
     () => () => {
       if (editor && !editor.isDestroyed) {
@@ -2161,6 +1943,7 @@ function ComposerPromptEditorTiptapInner(
     };
     const suppressTrigger =
       literalText ||
+      Boolean(transaction.getMeta(DICTATION_INSERT_META)) ||
       isInCode(updated.view) ||
       [updated.state.selection.$from.nodeBefore, updated.state.selection.$from.nodeAfter].some(
         (node) => node?.isInline && node.isAtom && !node.isText && node.type.name !== "hardBreak",

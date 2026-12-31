@@ -148,11 +148,48 @@ export function createSpeechAudio(config: {
     },
     audio: () => raw(0, length),
     samples: () => length,
-    /** Uncommitted filtered speech currently buffered in the open window (non-destructive). */
+    /** Uncommitted voiced speech in the open window (returns empty on pure silence to avoid Whisper hallucinations). */
     preview(): Float32Array {
       const samples = Math.min(length, probs.length * frame);
       if (config.nativeStreaming || samples <= start) return emptyPcm;
-      return read(start, samples);
+      const firstFrame = Math.floor(start / frame);
+      const lastFrame = Math.floor((samples - 1) / frame);
+      let firstVoiced = -1;
+      let lastVoiced = -1;
+      for (let f = firstFrame; f <= lastFrame; f++) {
+        if (keep[f]) {
+          if (firstVoiced === -1) firstVoiced = f;
+          lastVoiced = f;
+        }
+      }
+      if (firstVoiced === -1) return emptyPcm;
+      const voicedStart = Math.max(start, firstVoiced * frame);
+      const voicedEnd = Math.min(samples, (lastVoiced + 1) * frame);
+      return read(voicedStart, voicedEnd);
+    },
+    /** Seals the open window early when a clean pause occurs after sufficient speech, keeping live GPU decode fast. */
+    takeCompletedPause(minSpeechMs: number, minSilenceMs: number): Float32Array | null {
+      const samples = Math.min(length, probs.length * frame);
+      if (config.nativeStreaming || !eligible || samples - start < (minSpeechMs * rate) / 1000) {
+        return null;
+      }
+      const firstFrame = Math.floor(start / frame);
+      const lastFrame = Math.floor((samples - 1) / frame);
+      let lastVoicedFrame = -1;
+      let voicedFrames = 0;
+      for (let f = firstFrame; f <= lastFrame; f++) {
+        if (keep[f]) {
+          voicedFrames += 1;
+          lastVoicedFrame = f;
+        }
+      }
+      if (lastVoicedFrame === -1 || voicedFrames * frame < 1.5 * rate) return null;
+      const trailingSilenceSamples = samples - (lastVoicedFrame + 1) * frame;
+      if (trailingSilenceSamples < (minSilenceMs * rate) / 1000) return null;
+      const cut = Math.min(samples, Math.floor(((lastVoicedFrame + 1) * frame + samples) / 2));
+      const chunk = read(start, cut);
+      start = cut;
+      return chunk.length > 0 ? chunk : null;
     },
     take(final = false): Float32Array[] {
       const samples = Math.min(length, probs.length * frame);
