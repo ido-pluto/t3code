@@ -224,20 +224,23 @@ function tailAfterLocked(
   return finalWords.length > lockedWords.length ? finalWords.slice(lockedWords.length) : [];
 }
 
+const TRAILING_WORD_SETTLE_SEC = 0.45;
+
 /**
- * Locks each spoken word into editable `committed` text as soon as a newer word follows or it
- * agrees across two consecutive ticks, never rewriting shown words and never freezing if TinyASR
- * trims or slides its `open` window shorter than previously locked words.
+ * Locks each spoken word into editable `committed` text as soon as a newer word follows, it agrees
+ * across two ticks, or 450ms of audio passes without it changing. Shows the single in-progress
+ * trailing word in `tentative` immediately so the last word of a sentence is never hidden live.
  */
 export function createMonotonicTinyAsrStabilizer() {
   const committedWords: string[] = [];
   let lockedOpenWords: string[] = [];
   let pendingTrailingWord: string | null = null;
+  let pendingSinceSec = 0;
   let lastEmittedCommitted = "";
   let lastEmittedTentative = "";
 
   return {
-    apply(events: ReadonlyArray<TinyAsrEvent>, _audioDurationSec: number): SpeechStreamText | null {
+    apply(events: ReadonlyArray<TinyAsrEvent>, audioDurationSec: number): SpeechStreamText | null {
       for (const event of events) {
         if (event.type === "commit" && "words" in event) {
           const finalWords = event.words.map((word) => word.text.trim()).filter(Boolean);
@@ -275,7 +278,13 @@ export function createMonotonicTinyAsrStabilizer() {
           }
 
           if (unseen.length === 0) {
-            pendingTrailingWord = null;
+            if (
+              pendingTrailingWord !== null &&
+              audioDurationSec - pendingSinceSec >= TRAILING_WORD_SETTLE_SEC
+            ) {
+              lockedOpenWords.push(pendingTrailingWord);
+              pendingTrailingWord = null;
+            }
             continue;
           }
 
@@ -292,14 +301,29 @@ export function createMonotonicTinyAsrStabilizer() {
             pendingTrailingWord = null;
           } else {
             pendingTrailingWord = lastWord;
+            pendingSinceSec = audioDurationSec;
           }
         }
       }
 
-      // Emit ALL monotonically locked words as editable `committed` text so the user can select,
-      // edit, delete, or paste around them immediately while speaking (never locked in a ghost span).
+      // If no events arrived for 450ms (user paused at the end of a sentence), promote the
+      // trailing word into editable `committed` text so the user can edit or delete it too.
+      if (
+        events.length === 0 &&
+        pendingTrailingWord !== null &&
+        audioDurationSec - pendingSinceSec >= TRAILING_WORD_SETTLE_SEC
+      ) {
+        lockedOpenWords.push(pendingTrailingWord);
+        pendingTrailingWord = null;
+      }
+
       const committed = joinWords([...committedWords, ...lockedOpenWords]);
-      const tentative = "";
+      const tentative =
+        pendingTrailingWord !== null
+          ? committed.length > 0
+            ? ` ${pendingTrailingWord}`
+            : pendingTrailingWord
+          : "";
       if (committed === lastEmittedCommitted && tentative === lastEmittedTentative) {
         return null;
       }
@@ -659,9 +683,13 @@ const make = Effect.gen(function* () {
         } finally {
           x.tinyasr_dealloc(ptr, pcm.length * 4);
         }
-        if (!rawJson) return null;
+        if (!rawJson) {
+          return stabilizer.apply([], totalSamples / 16_000);
+        }
         const decoded = decodeTinyAsrEvents(rawJson);
-        if (Option.isNone(decoded)) return null;
+        if (Option.isNone(decoded)) {
+          return stabilizer.apply([], totalSamples / 16_000);
+        }
         return stabilizer.apply(decoded.value, totalSamples / 16_000);
       },
       detectedLanguage() {

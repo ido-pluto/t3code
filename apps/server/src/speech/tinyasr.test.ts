@@ -15,11 +15,11 @@ describe("resolveTinyAsrTarget", () => {
 });
 
 describe("createMonotonicTinyAsrStabilizer", () => {
-  it("locks words immediately into editable committed text and never rewrites on commit", () => {
+  it("locks words immediately into editable committed text and shows trailing word immediately", () => {
     const stabilizer = createMonotonicTinyAsrStabilizer();
 
-    // First tick: "שלום," and "אני" already have a word after them -> lock directly into editable
-    // `committed` text, while the trailing unfinished word "ככה." is held back.
+    // First tick: "שלום," and "אני" lock directly into editable `committed`, while the trailing
+    // word "ככה." is shown immediately in `tentative` so the last word is never hidden live.
     expect(
       stabilizer.apply(
         [
@@ -30,9 +30,9 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         ],
         0.8,
       ),
-    ).toEqual({ committed: "שלום, אני", tentative: "" });
+    ).toEqual({ committed: "שלום, אני", tentative: " ככה." });
 
-    // Second tick: "בודק" now has "עכשיו" after it -> appends smoothly without touching "שלום, אני".
+    // Second tick: "בודק" now has "עכשיו" after it -> locks into `committed`, "עכשיו" in `tentative`.
     expect(
       stabilizer.apply(
         [
@@ -43,10 +43,15 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         ],
         1.2,
       ),
-    ).toEqual({ committed: "שלום, אני בודק", tentative: "" });
+    ).toEqual({ committed: "שלום, אני בודק", tentative: " עכשיו" });
 
-    // Mid-recording commit: preserves already-shown words ("שלום, אני בודק") and only appends the
-    // unshown tail ("עכשיו.") so the sentence never jumps while still speaking.
+    // After 450ms pause with no new events, trailing word "עכשיו" promotes into editable `committed`.
+    expect(stabilizer.apply([], 1.7)).toEqual({
+      committed: "שלום, אני בודק עכשיו",
+      tentative: "",
+    });
+
+    // Mid-recording commit: preserves already-shown words without duplicating them.
     expect(
       stabilizer.apply(
         [
@@ -57,7 +62,7 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         ],
         2.0,
       ),
-    ).toEqual({ committed: "שלום, אני בודק עכשיו.", tentative: "" });
+    ).toBeNull();
 
     // A subsequent replace event covering the whole paragraph (with shifted word counts) must not
     // duplicate already-committed words after a pause.
@@ -77,7 +82,7 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         ],
         3.0,
       ),
-    ).toEqual({ committed: "שלום, אני בודק עכשיו. וממשיך", tentative: "" });
+    ).toEqual({ committed: "שלום, אני בודק עכשיו וממשיך", tentative: "" });
   });
 
   it("never freezes when TinyASR slides or trims its open window shorter than locked words", () => {
@@ -100,7 +105,7 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         ],
         1.0,
       ),
-    ).toEqual({ committed: "אני עובד על המערכת החדשה", tentative: "" });
+    ).toEqual({ committed: "אני עובד על המערכת החדשה", tentative: " שלי" });
 
     // TinyASR slides/trims `open` to 4 words (< 5 locked words), starting near the tail.
     expect(
@@ -113,6 +118,6 @@ describe("createMonotonicTinyAsrStabilizer", () => {
         ],
         1.6,
       ),
-    ).toEqual({ committed: "אני עובד על המערכת החדשה ועכשיו", tentative: "" });
+    ).toEqual({ committed: "אני עובד על המערכת החדשה ועכשיו", tentative: " ממשיך" });
   });
 });

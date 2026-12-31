@@ -1265,33 +1265,44 @@ function reconcileLiveDictationFromEditor(
   }));
   const reconciledTexts = reconcileMultiSegmentLiveDictation(segmentInputs, finalTranscript);
 
-  // Single-segment fast path when there is no surrounding pasted content split: replace in place.
+  // Pair each segment with its reconciled text, then apply replacements in descending document
+  // position order so earlier edits never shift positions even if a later segment was inserted
+  // above an earlier one (e.g. user moved caret backwards mid-dictation).
+  const editsByDescendingPos = editableSegments
+    .map((entry, idx) => ({
+      ...entry,
+      isChronologicallyLast: idx === editableSegments.length - 1,
+      replacement: (reconciledTexts[idx] ?? "").trim(),
+    }))
+    .toSorted((a, b) => b.from - a.from);
+
   const tr = editor.state.tr
     .setMeta(DictationPreviewPluginKey, EMPTY_LIVE_DICTATION_STATE)
     .setMeta("addToHistory", false);
 
-  let finalCaretPos: number | null = null;
-  for (let i = editableSegments.length - 1; i >= 0; i -= 1) {
-    const { seg, from, to } = editableSegments[i]!;
-    const replacement = (reconciledTexts[i] ?? "").trim();
+  let lastSpokenCaretPos: number | null = null;
+  for (const entry of editsByDescendingPos) {
+    const { seg, from, to, replacement, isChronologicallyLast } = entry;
     if (replacement.length === 0) {
       const bounds = safeSegmentDeleteBounds(tr.doc, seg);
       if (bounds.to > bounds.from && !rangeContainsNonTextAtom(tr.doc, bounds.from, bounds.to)) {
         tr.delete(bounds.from, bounds.to);
       }
-      if (finalCaretPos === null) {
-        finalCaretPos = bounds.from;
+      if (isChronologicallyLast) {
+        lastSpokenCaretPos = bounds.from;
       }
     } else {
       tr.insertText(replacement, from, to);
-      if (finalCaretPos === null) {
-        finalCaretPos = from + replacement.length;
+      if (isChronologicallyLast) {
+        lastSpokenCaretPos = from + replacement.length;
+      } else if (lastSpokenCaretPos !== null && from <= lastSpokenCaretPos) {
+        lastSpokenCaretPos += replacement.length - (to - from);
       }
     }
   }
 
-  if (finalCaretPos !== null) {
-    const clampedCaret = Math.max(1, Math.min(finalCaretPos, tr.doc.content.size));
+  if (lastSpokenCaretPos !== null) {
+    const clampedCaret = Math.max(1, Math.min(lastSpokenCaretPos, tr.doc.content.size));
     tr.setSelection(TextSelection.near(tr.doc.resolve(clampedCaret)));
   }
   editor.view.dispatch(tr);

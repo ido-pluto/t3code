@@ -98,4 +98,16 @@ describe("reconcileMultiSegmentLiveDictation", () => {
     );
     expect(result).toEqual(["תבדוק את הקוד הזה,", "למה זה לא עובד בכלל?"]);
   });
+
+  it("never wipes out a later segment on stop when earlier alignment eats to the end of final", () => {
+    const result = reconcileMultiSegmentLiveDictation(
+      [
+        { injected: "שלום אני בודק את זה", edited: "שלום אני בודק" },
+        { injected: "וממשיך לדבר עכשיו", edited: "וממשיך לדבר עכשיו" },
+      ],
+      "שלום אני בודק את זה",
+    );
+    expect(result[0]).toBe("שלום אני בודק");
+    expect(result[1]).toBe("וממשיך לדבר עכשיו");
+  });
 });

@@ -388,7 +388,13 @@ export function reconcileMultiSegmentLiveDictation(
     }
 
     const sliceFinal = theirsWords.slice(theirsStart, theirsEnd).join(" ");
-    results.push(reconcileLiveDictationWithFinal(seg.injected, seg.edited, sliceFinal));
+    if (sliceFinal.length === 0 && seg.edited.trim().length > 0) {
+      // Never wipe out a live-dictated segment that the user saw on screen if the final slice
+      // for this segment came back empty due to alignment skew or a missed trailing utterance.
+      results.push(seg.edited.trim());
+    } else {
+      results.push(reconcileLiveDictationWithFinal(seg.injected, seg.edited, sliceFinal));
+    }
     theirsStart = theirsEnd;
   }
 
