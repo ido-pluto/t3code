@@ -1049,8 +1049,6 @@ const make = Effect.gen(function* () {
     if (downloading?.modelId === definition.id) return yield* new SpeechBusyError({ operation });
     const rawLanguage = effectiveSpeechLanguage(definition, options.speechLanguage);
     const modelPrimaryLanguage = inferModelPrimaryLanguage(definition);
-    const language =
-      rawLanguage === "auto" && modelPrimaryLanguage ? modelPrimaryLanguage : rawLanguage;
     const customWords = normalizeSpeechCustomWords(options.speechCustomWords).terms;
     const recognitionWords = speechRecognitionWords(options.speechHints, customWords);
     let correct: (text: string) => string = (text) => text;
@@ -1067,15 +1065,13 @@ const make = Effect.gen(function* () {
       !streamModel.supportsStreaming &&
       definition.supportsTranslation &&
       streamModel.supportsTranslation &&
-      language !== "en";
+      rawLanguage !== "en";
     if (
       wire.partialText &&
       !streamModel.supportsStreaming &&
       !willTranslateToEnglish &&
       tinyAsrPreview
     ) {
-      // Keep TinyASR in user-selected language (or auto with specialist hint) so bilingual users
-      // still get instant streaming while specialist models like ivrit-ai receive their forced token.
       tinyAsrSession = yield* tinyAsrPreview
         .openSession(rawLanguage, modelPrimaryLanguage)
         .pipe(Effect.orElseSucceed(() => null));
@@ -1091,18 +1087,34 @@ const make = Effect.gen(function* () {
       ? yield* silenceModelPath(streamModel, options, false)
       : undefined;
     let nativeOptions: Parameters<LoadedModel["begin"]>[0] = { timestamps: "none" };
+    let detectedStreamLanguage: string | undefined;
+    const resolveAutoDetectedHint = (fallbackToModelPrimary: boolean): string | undefined => {
+      if (rawLanguage !== "auto") return undefined;
+      const candidate =
+        detectedStreamLanguage ??
+        tinyAsrSession?.detectedLanguage() ??
+        (fallbackToModelPrimary ? modelPrimaryLanguage : undefined);
+      if (!candidate) return undefined;
+      return nativeSpeechLanguage(streamModel.languages, candidate);
+    };
     const beginStream = async () => {
       translateToEnglish =
         options.speechTranslateToEnglish &&
         !streamModel.supportsStreaming &&
         definition.supportsTranslation &&
         streamModel.supportsTranslation &&
-        language !== "en";
+        rawLanguage !== "en";
       const vocabulary =
         streamModel.supportsVocabulary && !translateToEnglish && recognitionWords.length
           ? recognitionWords
           : undefined;
-      const hint = nativeSpeechLanguage(streamModel.languages, language);
+      // When TinyLID is running in auto mode, keep initial language unset so TinyLID's real
+      // spoken-language detection locks the exact language for the final pass (he, en, etc.).
+      const initialLanguage =
+        rawLanguage === "auto" && !tinyAsrSession && modelPrimaryLanguage
+          ? modelPrimaryLanguage
+          : rawLanguage;
+      const hint = nativeSpeechLanguage(streamModel.languages, initialLanguage);
       nativeOptions = {
         timestamps: "none",
         ...(hint ? { language: hint } : {}),
@@ -1178,6 +1190,8 @@ const make = Effect.gen(function* () {
           if (tinyAsrSession) {
             try {
               tinyPreview = tinyAsrSession.push(pcm);
+              const detected = tinyAsrSession.detectedLanguage();
+              if (detected) detectedStreamLanguage = detected;
             } catch {
               try {
                 tinyAsrSession.dispose();
@@ -1185,9 +1199,10 @@ const make = Effect.gen(function* () {
               tinyAsrSession = null;
             }
           }
+          const detectedHint = resolveAutoDetectedHint(false);
           let update: Awaited<ReturnType<LoadedModel["feed"]>> | undefined;
           try {
-            update = await streamModel.feed(pcm);
+            update = await streamModel.feed(pcm, detectedHint);
           } catch (cause) {
             update = await recoverOnCpu(cause);
             revisionBase += lastNativeRevision;
@@ -1215,16 +1230,19 @@ const make = Effect.gen(function* () {
           };
         }),
       finish: run(async () => {
+        const finalDetected = tinyAsrSession?.detectedLanguage();
+        if (finalDetected) detectedStreamLanguage = finalDetected;
         try {
           tinyAsrSession?.dispose();
         } catch {}
         tinyAsrSession = null;
+        const finishLanguageHint = resolveAutoDetectedHint(true);
         let text: string;
         try {
-          text = await streamModel.finish().catch(async (cause: unknown) => {
+          text = await streamModel.finish(finishLanguageHint).catch(async (cause: unknown) => {
             await recoverOnCpu(cause);
             if (closed || signal.aborted) throw cause;
-            return streamModel.finish();
+            return streamModel.finish(finishLanguageHint);
           });
         } catch (cause) {
           started = false;
@@ -1240,8 +1258,12 @@ const make = Effect.gen(function* () {
             offset += chunk.length;
           }
           const inference = streamModel;
+          const finalOptions =
+            finishLanguageHint && !nativeOptions.language
+              ? { ...nativeOptions, language: finishLanguageHint }
+              : nativeOptions;
           text = await inference
-            .transcribe(recording, nativeOptions, options.speechSilenceFiltering, finalVadPath)
+            .transcribe(recording, finalOptions, options.speechSilenceFiltering, finalVadPath)
             .then(
               (result) => result.text || text,
               () => {
@@ -1254,15 +1276,14 @@ const make = Effect.gen(function* () {
         finished = true;
         return correct(text);
       }).pipe(
-        Effect.flatMap((text) =>
-          finalizeTranscript(
-            text,
-            options,
-            translateToEnglish ? "en" : language === "auto" ? undefined : language,
-            definition.id,
-            customWords,
-          ),
-        ),
+        Effect.flatMap((text) => {
+          const finalLanguage = translateToEnglish
+            ? "en"
+            : rawLanguage === "auto"
+              ? (detectedStreamLanguage ?? modelPrimaryLanguage)
+              : rawLanguage;
+          return finalizeTranscript(text, options, finalLanguage, definition.id, customWords);
+        }),
       ),
     };
   });

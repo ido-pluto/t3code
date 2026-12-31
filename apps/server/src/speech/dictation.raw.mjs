@@ -274,9 +274,15 @@ process.on("message", async (message) => {
       await begin(message, true);
       process.send({ type: "t3-speech-reply", ok: true });
     } else if (message.kind === "feed") {
+      if (message.language && options) {
+        options = { ...options, language: message.language };
+      }
       const preview = await feed(message.pcm);
       process.send({ type: "t3-speech-reply", ok: true, revision: ++revision, preview });
     } else if (message.kind === "finish") {
+      if (message.language && options) {
+        options = { ...options, language: message.language };
+      }
       await feed(undefined, true);
       if (nativeStreaming && heardAudio) await stream.finalize();
       const text = nativeStreaming ? (heardAudio ? stream.text.full : "") : texts.join(" ").trim();

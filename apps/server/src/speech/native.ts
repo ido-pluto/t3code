@@ -238,14 +238,14 @@ async function loadNativeSpeechModelOnce(
     ) => {
       await send({ kind: "begin", options, filterSilence, vadPath, livePreview });
     },
-    feed: async (pcm: Float32Array) => {
-      const reply = await send({ kind: "feed", pcm });
+    feed: async (pcm: Float32Array, language?: string) => {
+      const reply = await send({ kind: "feed", pcm, ...(language ? { language } : {}) });
       if (typeof reply.revision !== "number" || reply.preview === undefined)
         throw new Error("Invalid speech stream response.");
       return { revision: reply.revision, text: reply.preview };
     },
-    finish: async () => {
-      const reply = await send({ kind: "finish" });
+    finish: async (language?: string) => {
+      const reply = await send({ kind: "finish", ...(language ? { language } : {}) });
       if (typeof reply.text !== "string") throw new Error("Invalid speech stream response.");
       return reply.text;
     },
